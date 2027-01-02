@@ -76,7 +76,7 @@ export function renderMarkdown({ startedAt, environment, sizes, results }) {
 
 /**
  * Waits until a copy is on the disk, and puts it into the file cache in the place of its source. Without that a case also
- * measures the writing of its own copy (a sweep of 50,000 links took 20 s instead of 3 s), or reads a large copy from the disk.
+ * measures the writing of its own copy (a sweep of 50,000 links took 20 s instead of 8 s), or reads a large copy from the disk.
  */
 function settle(source, copy) {
   const fd = fs.openSync(copy, 'r+');

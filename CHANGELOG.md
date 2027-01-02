@@ -9,6 +9,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **Overview with many synced pairs** (JFSHD-226): all open dashboards share one count of the numbers behind the Activity charts and **Run success**. Before, the server counted them again every 4 seconds for each open Overview and did nothing else meanwhile. A small installation still shows new runs within seconds. With hundreds of thousands of pairs the numbers can be up to a minute behind, also after **Refresh**, and the page says so. One open Overview takes 2% of the server's time instead of 7% with 100,000 pairs, and 9% instead of 84% with 1,000,000 ([Performance](docs/performance.md)). For API clients: `GET /api/stats/daily` answers from this count, with the same fields.
+- **Rules with many pairs no longer stop the server** (JFSHD-227): the linked-record sweep and **Resync** read and queue the pairs of a rule in pages of 500, and the server goes on with other work after each page. Before, a sweep of a rule with 50,000 pairs stopped it for up to 5 s, and one with 500,000 pairs ended the process, because the pairs did not fit into memory. Saving a rule reads its pairs only when a mapping changed, so switching a rule with 50,000 pairs on or off takes 0.003 s instead of 0.9 s. **Needs attention** on the **Synced issues** page finds its pairs through a new index: 0.007 s instead of 2.1 s with 100,000 pairs ([Performance](docs/performance.md)). The first start after the upgrade creates the index: 0.6 s with 100,000 pairs and 10 s with 1,000,000 on a laptop. For API clients: `POST /api/integrations/:id/resync` still answers when every pair is queued, now after about 6 s for 50,000 pairs instead of 2 s.
+
+### Fixed
+
+- A polling cycle that took longer than two minutes together with its linked-record sweep failed after it had queued the sweep, and the retry queued the sweep again. Only the time for reading the provider counts now (JFSHD-227).
+- One pair with damaged metadata in the database stopped the linked-record sweeps of its whole rule. Now only the jobs of that pair fail (JFSHD-227).
 
 ## [3.1.0] - 2027-01-02
 

@@ -1,9 +1,8 @@
 # Performance
 
 How Sync Hub behaves with 10,000, 100,000 and 1,000,000 linked pairs, how that was measured, and what it means for the
-choice of a storage backend. The numbers are from one run on 2027-01-01 (application 3.0.0, commit `d9d41b7` with the indexes of
-JFSHD-225). [§8](#8-what-the-indexes-changed) compares them with a run before the indexes. The daily statistics and the Overview were
-measured again on 2027-01-02, with one count for all dashboards (JFSHD-226).
+choice of a storage backend. The numbers are from one run on 2027-01-02 (application 3.1.0, commit `d726a2a` with the pages of
+JFSHD-227). [§8](#8-what-was-made-faster) compares them with earlier versions.
 
 - [1. Summary](#1-summary)
 - [2. Running the benchmark](#2-running-the-benchmark)
@@ -12,7 +11,7 @@ measured again on 2027-01-02, with one count for all dashboards (JFSHD-226).
 - [5. Environment](#5-environment)
 - [6. Results](#6-results)
 - [7. What limits a large installation](#7-what-limits-a-large-installation)
-- [8. What the indexes changed](#8-what-the-indexes-changed)
+- [8. What was made faster](#8-what-was-made-faster)
 - [9. What this means for the storage backend](#9-what-this-means-for-the-storage-backend)
 - [10. Limits of these numbers](#10-limits-of-these-numbers)
 
@@ -23,16 +22,16 @@ wait until it returns. So the question for each operation is how long it blocks 
 
 | Links | Verdict |
 | ---: | --- |
-| 10,000 | Works well. The longest regular block is 0.5 s (the daily sweep of a rule with 5,000 pairs). |
-| 100,000 | Works, with pauses. A rule with 50,000 pairs blocks the server for 1.7 s per direction every 15 minutes and for 5.0 s once a day. |
-| 1,000,000 | Not usable with the present code. The sweep of a rule with 500,000 pairs ends the server process: it runs out of memory. While an Overview page is open, counting the daily statistics blocks the server for 3.3 s about once a minute, or for 7.1 s when the charts show 90 days. |
+| 10,000 | Works well. No regular block is longer than 0.1 s. |
+| 100,000 | Works well. The sweep of a rule with 50,000 pairs takes 2.6 s for the open pairs and 8.3 s for all, but never blocks the server for more than 0.1 s at a time. Longer blocks: counting the daily statistics for an open Overview page (0.3 s about every 15 seconds), saving such a rule with a changed mapping (0.5 s), and an HTTP 429 with 200,000 waiting jobs (1.4 s). |
+| 1,000,000 | Works, with long pauses. While an Overview page is open, counting the daily statistics blocks the server for 3.2 s about once a minute, or for 7.1 s when the charts show 90 days. Saving a rule with 500,000 pairs and a changed mapping blocks it for 5.1 s, and an HTTP 429 with 2,000,000 waiting jobs for 15 s. |
 
 - **The sync path does not depend on the size.** Claiming and completing a job takes 0.73 ms, finding a pair 0.06 ms,
-  saving one 0.17 ms and queueing 100 changed records 1.6 ms, with 10,000 links as with 1,000,000, also with two million
+  saving one 0.10 ms and queueing 100 changed records 1.6 ms, with 10,000 links as with 1,000,000, also with two million
   jobs waiting.
-- **What grows are a few reads that go through all links, jobs or log entries**, and four places that load all links, or
-  all links of a rule, into memory. Most of it is query shape, not a limit of SQLite: four indexes brought the health report
-  at 1,000,000 links from 13 s to 0.08 s ([§8](#8-what-the-indexes-changed)).
+- **What grows are a few reads that go through all links, jobs or log entries.** Most of it is query shape, not a limit of
+  SQLite: indexes brought the health report at 1,000,000 links from 13 s to 0.08 s, and reading the links of a rule in pages made
+  its sweep possible at all ([§8](#8-what-was-made-faster)).
 - **The providers' request limits come first.** On the largest Freshservice plan without an add-on, the default 15-minute
   sweep can check at most 2,400 open pairs ([§7](#7-what-limits-a-large-installation)).
 
@@ -69,7 +68,7 @@ It checks no timing.
 - **The real code.** The cases call the compiled server code: `AppDatabase`, the API routes through Fastify's `inject`
   (authentication, validation and JSON included, no network) and `PollingService`. No query is copied into the benchmark.
 - **One case at a time, each in its own process.** Peak memory and a crash belong to the case that caused them. A case that
-  writes gets its own copy of the database.
+  writes gets its own copy of the database, which is on the disk and in the file cache before the case starts.
 - **Samples.** The first run of a case warms the caches and is not counted. Then it repeats for 3 seconds, at least 3
   and at most 300 times, or once when a run takes over 20 seconds. A case that changes what it measures (parking, sweeps,
   resync) runs once per copy, on up to three copies. The tables give the median, and in parentheses the 95th percentile,
@@ -82,14 +81,11 @@ It checks no timing.
 On 2026-12-31 a second run with 10,000 and 100,000 links gave the same medians: the typical difference was 1%. The cases that write
 much (parking, discovery, sweeps, resync) differed by up to 36%, because they wait for the disk; all others by at most 8%.
 
-A case that writes is slower while the system is still busy with the copies of the databases. In this run the slowest of three
-samples of a sweep took almost six times the median. Claiming a job with 1,000,000 links took 1.0 ms right after the databases
-were created and 0.73 to 0.74 ms in two repeats with `--reuse`; the tables have the first repeat. Repeat a number that looks wrong
-before you look for a reason.
+Repeat a number that looks wrong before you look for a reason. Until JFSHD-227 a case that writes also waited for the disk that
+was still busy with its copy: the sweep of all 50,000 pairs once took 20 s instead of 8 s.
 
-*Queue a discovery page of 100 waiting records* was added and measured later the same day, and the cases of the daily statistics and
-the Overview on 2027-01-02, each with its change that the end of [§8](#8-what-the-indexes-changed) describes. In the Overview case
-the clock of the API moves 4 seconds with each refresh, so the daily statistics are counted as often as for a real page.
+In the Overview case the clock of the API moves 4 seconds with each refresh, so the daily statistics are counted as often as for a
+real page.
 
 ## 4. Data set
 
@@ -136,14 +132,14 @@ Milliseconds unless noted: median (95th percentile). *Backlog* marks the cases o
 
 | Case | 10,000 | 100,000 | 1,000,000 |
 | --- | ---: | ---: | ---: |
-| claim and complete one job | 0.73 (0.94) | 0.73 (0.92) | 0.73 (0.87) |
-| claim and complete one job (backlog) | 0.72 (0.99) | 0.73 (0.97) | 0.74 (1.0) |
-| idle claim (nothing due) | 0.08 (0.10) | 0.07 (0.09) | 0.08 (0.10) |
-| queue a discovery page of 100 new records | 1.5 (17) | 1.6 (42) | 1.6 (40) |
-| queue a sweep page of 250 waiting records | 1.1 (1.2) | 1.1 (1.3) | 1.2 (1.6) |
-| queue a discovery page of 100 waiting records | 0.69 (0.89) | 0.66 (1.1) | 0.69 (0.84) |
-| rate limit parks the waiting jobs | 124 (126) | 1,170 (3,308) | 17,052 (17,057) |
-| Queue page refresh | 124 (130) | 201 (208) | 241 (249) |
+| claim and complete one job | 0.73 (0.95) | 0.73 (0.95) | 0.73 (0.91) |
+| claim and complete one job (backlog) | 0.73 (1.0) | 0.73 (1.1) | 0.73 (0.98) |
+| idle claim (nothing due) | 0.08 (0.09) | 0.08 (0.09) | 0.08 (0.09) |
+| queue a discovery page of 100 new records | 1.6 (42) | 1.6 (17) | 1.6 (40) |
+| queue a sweep page of 250 waiting records | 1.1 (2.1) | 0.91 (1.1) | 0.98 (1.4) |
+| queue a discovery page of 100 waiting records | 0.69 (0.88) | 0.65 (0.86) | 0.68 (0.84) |
+| rate limit parks the waiting jobs | 173 (175) | 1,442 (1,664) | 15,169 (16,794) |
+| Queue page refresh | 114 (116) | 190 (198) | 244 (253) |
 
 The samples above 10 ms while queueing are checkpoints of the write-ahead log: with automatic checkpoints off there were none.
 
@@ -151,29 +147,29 @@ The samples above 10 ms while queueing are checkpoints of the write-ahead log: w
 
 | Case | 10,000 | 100,000 | 1,000,000 |
 | --- | ---: | ---: | ---: |
-| `GET /api/health/details` | 14 (15) | 23 (25) | 77 (86) |
-| `GET /api/health/details` (backlog) | 15 (17) | 34 (37) | 187 (195) |
-| `GET /api/inbox` | 16 (17) | 27 (30) | 90 (99) |
-| `GET /api/inbox?view=groups` | 18 (19) | 35 (41) | 167 (178) |
+| `GET /api/health/details` | 13 (15) | 23 (24) | 78 (88) |
+| `GET /api/health/details` (backlog) | 15 (16) | 35 (36) | 190 (206) |
+| `GET /api/inbox` | 15 (17) | 26 (29) | 89 (105) |
+| `GET /api/inbox?view=groups` | 17 (18) | 34 (37) | 170 (175) |
 
 | Case | 10,000 | 100,000 | 1,000,000 |
 | --- | ---: | ---: | ---: |
-| `GET /api/stats` | 0.97 (1.3) | 12 (13) | 115 (119) |
-| `GET /api/stats` (backlog) | 1.5 (1.8) | 18 (19) | 178 (184) |
-| `GET /api/integrations` | 1.0 (1.4) | 4.2 (4.8) | 39 (41) |
-| `GET /api/integrations` (backlog) | 2.6 (3.1) | 20 (21) | 211 (215) |
-| count the daily statistics, 14 days | 18 (19) | 255 (259) | 3,254 (3,345) |
-| `GET /api/stats/daily?days=14` | 0.20 (0.36) | 0.21 (0.37) | 0.21 (0.34) |
-| `GET /api/stats/queue-hourly` | 104 (114) | 165 (179) | 165 (172) |
-| `GET /api/logs/runs?limit=5` | 2.4 (3.2) | 2.3 (3.2) | 2.3 (3.1) |
-| log search, text without a match | 7.5 (9.4) | 26 (28) | 27 (46) |
-| `GET /api/metrics` | 14 (15) | 30 (31) | 134 (143) |
-| Overview open for 16 s | 108 (109) | 351 (357) | 626 (3,875) |
+| `GET /api/stats` | 0.93 (1.1) | 12 (14) | 116 (119) |
+| `GET /api/stats` (backlog) | 1.4 (1.6) | 18 (20) | 183 (206) |
+| `GET /api/integrations` | 0.97 (1.3) | 4.1 (4.7) | 40 (42) |
+| `GET /api/integrations` (backlog) | 2.4 (2.7) | 20 (21) | 211 (216) |
+| count the daily statistics, 14 days | 18 (19) | 261 (263) | 3,168 (3,179) |
+| `GET /api/stats/daily?days=14` | 0.20 (0.31) | 0.21 (0.28) | 0.21 (0.47) |
+| `GET /api/stats/queue-hourly` | 94 (96) | 158 (171) | 160 (174) |
+| `GET /api/logs/runs?limit=5` | 2.3 (3.3) | 2.3 (3.1) | 2.3 (3.3) |
+| log search, text without a match | 6.9 (7.4) | 27 (28) | 27 (29) |
+| `GET /api/metrics` | 13 (14) | 30 (31) | 138 (142) |
+| Overview open for 16 s | 107 (110) | 359 (400) | 613 (4,011) |
 
 `Overview open for 16 s` is what one open Overview page requests in that time: four times the statistics, the daily
 statistics and the recent activity, once the health report and the rules. Its share of the event loop is 1% with 10,000
 links, 2% with 100,000 and 9% with 1,000,000. The daily statistics are counted once for all open pages and then reused
-([§8](#8-what-the-indexes-changed)), and the row of `GET /api/stats/daily` shows an answer from the reused count. With 1,000,000
+([§8](#8-what-was-made-faster)), and the row of `GET /api/stats/daily` shows an answer from the reused count. With 1,000,000
 links only one of four such windows has a count: the median shows a window without one, the 95th percentile the one with it, and
 the share covers all four. On every other page a visible dashboard still requests the statistics every 4 seconds and the health
 report every 16.
@@ -182,48 +178,50 @@ report every 16.
 
 | Case | 10,000 | 100,000 | 1,000,000 |
 | --- | ---: | ---: | ---: |
-| `GET /api/links` first page | 2.1 (2.9) | 2.1 (2.9) | 7.8 (8.8) |
-| `GET /api/links` deep page | 2.2 (3.1) | 3.6 (4.4) | 26 (28) |
-| `GET /api/links` one rule | 1.3 (2.0) | 2.4 (3.1) | 14 (16) |
-| link search, exact key | 8.3 (9.1) | 67 (69) | 660 (665) |
-| link search, ticket number | 15 (19) | 130 (133) | 1,271 (1,272) |
-| link search, no match | 7.8 (8.5) | 64 (66) | 628 (632) |
-| `GET /api/links` needs attention | 153 (202) | 2,191 (2,323) | out of memory |
+| `GET /api/links` first page | 2.1 (2.7) | 2.1 (3.0) | 7.5 (8.7) |
+| `GET /api/links` deep page | 2.2 (3.3) | 3.7 (4.6) | 25 (26) |
+| `GET /api/links` one rule | 1.3 (2.1) | 2.5 (3.1) | 15 (17) |
+| link search, exact key | 8.1 (9.0) | 69 (71) | 665 (671) |
+| link search, ticket number | 15 (16) | 135 (139) | 1,303 (1,306) |
+| link search, no match | 7.4 (7.9) | 66 (68) | 641 (645) |
+| `GET /api/links` needs attention | 2.1 (3.1) | 6.6 (7.7) | 72 (74) |
 | link lookup by key and by ticket | 0.06 (0.11) | 0.06 (0.11) | 0.06 (0.11) |
-| save a link | 0.16 (0.26) | 0.17 (0.26) | 0.17 (0.26) |
+| save a link | 0.09 (0.19) | 0.10 (0.20) | 0.10 (0.20) |
 
 ### 6.4 Polling, sweep and resync
 
 | Case | 10,000 | longest stall | 100,000 | longest stall | 1,000,000 | longest stall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| polling pass, no changes | 9.4 (20) | 12 | 9.3 (20) | 12 | 9.2 (20) | 21 |
-| discovery of 1,000 changed tickets | 99 (107) | 27 | 151 (195) | 81 | 110 (156) | 66 |
-| sweep of the largest rule, active pairs | 273 (283) | 146 | 3,246 (3,266) | 1,670 | out of memory | out of memory |
-| sweep of the largest rule, all pairs | 1,009 (5,865) | 547 | 9,830 (12,670) | 4,966 | out of memory | out of memory |
-| resync of the largest rule | 233 (235) | 233 | 1,749 (1,750) | 1,749 | out of memory | out of memory |
+| polling pass, no changes | 9.3 (20) | 20 | 9.3 (20) | 21 | 9.3 (20) | 28 |
+| discovery of 1,000 changed tickets | 99 (105) | 30 | 152 (193) | 89 | 110 (189) | 71 |
+| sweep of the largest rule, active pairs | 251 (252) | 50 | 2,571 (2,578) | 103 | 24,408 (24,408) | 99 |
+| sweep of the largest rule, all pairs | 509 (511) | 38 | 8,255 (8,257) | 102 | 84,305 (84,305) | 1,052 |
+| resync of the largest rule | 266 (315) | 44 | 5,997 (6,028) | 100 | 77,631 (77,631) | 269 |
+| save of the largest rule, a status row changed | 51 (62) | 62 | 486 (492) | 492 | 5,067 (5,159) | 5,159 |
 
-The largest rule has 5,000, 50,000 and 500,000 pairs. A sweep covers both directions, one after the other, and each direction is
-one block. So is the resync. Provider time is not included.
+The largest rule has 5,000, 50,000 and 500,000 pairs. A sweep covers both directions, one after the other. The sweep and the
+resync read and queue 500 pairs in one step and then give the event loop a turn, so the longest stall is that of the slowest page.
+The save of a rule reads all its pairs in one step when a mapping changed, and none of them otherwise. Provider time is not
+included.
 
-A sweep queues 250 pairs per transaction, and checkpoints of the write-ahead log between them take most of its time. Queueing
-50,000 pairs in one direction took 2.1 to 4.2 s in repeated runs, because each checkpoint waits for the disk, but always 0.7 to
-0.9 s without checkpoints or in one transaction. Reading the links before that takes another 0.7 to 0.9 s.
+Most of the time of a sweep and a resync is the disk: a checkpoint of the write-ahead log follows almost every page and waits
+until the pages of the database are written. Without checkpoints a resync of 50,000 pairs took 1.5 s. With them repeated runs took
+3.5 to 6.0 s. The longest stall among the 2,000 pages of the largest sweep was 1.1 s.
 
 ### 6.5 Memory
 
-Peak resident memory in MB. All other cases stay between 119 and 304 MB at every size.
+Peak resident memory in MB. All other cases stay between 116 and 301 MB at every size.
 
 | Case | 10,000 | 100,000 | 1,000,000 |
 | --- | ---: | ---: | ---: |
-| `GET /api/links` needs attention | 513 | 2,190 | out of memory |
-| sweep of the largest rule, active pairs | 212 | 1,058 | out of memory |
-| sweep of the largest rule, all pairs | 218 | 928 | out of memory |
-| resync of the largest rule | 180 | 599 | out of memory |
+| `GET /api/links` needs attention | 175 | 180 | 173 |
+| sweep of the largest rule, active pairs | 164 | 197 | 199 |
+| sweep of the largest rule, all pairs | 164 | 199 | 201 |
+| resync of the largest rule | 150 | 240 | 245 |
+| save of the largest rule, a status row changed | 229 | 214 | 214 |
 
-The links of a rule take about 10 KB each while they are loaded; the peak above that depends on when Node.js frees memory. The
-process ends with "heap out of memory" at the heap limit of Node.js, 4,144 MB here. On a host with less memory the limit is
-lower: with 560 MB the *Needs attention* filter fails at 100,000 links, while the sweep and the resync of 50,000 pairs still
-work.
+A link takes about 10 KB while it is loaded, and a page of 500 about 5 MB. What the cases take above an idle process is mostly the
+metadata of pages that Node.js has not freed yet.
 
 When the file does not fit into memory, reads that go through a table wait for the disk. The same 1,000,000 links with 2 GB
 for the process and its file cache, on an NVMe disk:
@@ -231,19 +229,23 @@ for the process and its file cache, on an NVMe disk:
 | Case | File in memory | 2 GB |
 | --- | ---: | ---: |
 | claim and complete one job | 0.73 | 0.71 |
-| `GET /api/health/details` | 77 | 85 |
-| `GET /api/stats` | 115 | 121 |
-| count the daily statistics, 14 days | 3,254 | 3,164 |
-| `GET /api/links` first page | 7.8 | 7.9 |
-| link search, no match | 628 | 23,055 |
+| `GET /api/health/details` | 78 | 85 |
+| `GET /api/stats` | 116 | 116 |
+| count the daily statistics, 14 days | 3,168 | 3,182 |
+| `GET /api/stats/daily?days=14` | 0.21 | 0.23 |
+| `GET /api/links` first page | 7.5 | 7.5 |
+| link search, no match | 641 | 14,009 |
+| `GET /api/links` needs attention | 72 | 71 |
+| sweep of the largest rule, active pairs | 24,408 | 46,352 |
 
-The link search reads the rows of all links. The *Needs attention* filter, the sweeps and the resync do so too.
+The link search reads the rows of all links, and a sweep the rows of the links of its rule. The longest stall of that sweep was
+0.1 s.
 
 The daily statistics read 1.3 GB of log entries and their indexes, which just fits: on 2026-12-31 two of six runs took 15 and 17 s.
 
 ```bash
 dd if=.artifacts/bench/links-1000000-steady.db iflag=nocache count=0    # drop the file from the cache
-systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0 node scripts/bench.mjs --reuse --links 1000000 --only 'stats$|daily|details$|first page|no match|one job$'
+systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0 node scripts/bench.mjs --reuse --links 1000000 --only 'stats$|daily|details$|first page|no match|one job$|needs attention|active pairs'
 ```
 
 ## 7. What limits a large installation
@@ -267,14 +269,15 @@ empties, and changes that only a sweep finds arrive later than the interval says
 
 | What | Why | Where |
 | --- | --- | --- |
-| *Needs attention* filter | Reads and parses every link before it takes one page | `listSyncLinks` with `filter` |
-| Sweep, resync, saving a rule | Read and parse every link of the rule at once, the sweep of the open pairs too. A sweep that ends the process is still due after the restart | `getSyncLinksByIntegration` |
+| Saving a rule with a changed mapping | Reads and parses every link of the rule in one step, because nothing may come between it and the save. It also writes those that an old version left without mapping signatures | `SyncEngine.initializeMappingSignatures` |
+| Link search | Reads the row of every link ([§6.3](#63-links)) | `listSyncLinks` with `q` |
+| Health report with many flagged links | Reads and parses every link that misses a record or needs a review, for example after the loss of a large project ([§8.1](#81-indexes-jfshd-225)) | `listFlaggedSyncLinks` |
 | HTTP 429 with a large backlog | One statement moves every waiting job of the site; each new 429 moves them again | `parkQueueJobsForConnections` |
 | Daily statistics (Overview) | One count reads all log entries of its period. All dashboards share it, but it runs again about once a minute | `getDailyStats` |
 
-Saving a rule was not measured; it reads the links like the resync does (`SyncEngine.initializeMappingSignatures`).
+## 8. What was made faster
 
-## 8. What the indexes changed
+### 8.1 Indexes (JFSHD-225)
 
 JFSHD-225 added four [indexes](database.md#4-indexes): two in the order of the links list, for all rules and for one, one with the
 few links that have a flag the health report looks for, and one on the status and type of the queue jobs. The waiting and failed
@@ -320,29 +323,70 @@ Two limits of these indexes:
 - Every flagged link is still read and parsed, so the health report is fast while few links have a flag. With 50,000 of 100,000
   links flagged, as after the loss of a large project, reading them takes 0.75 s, or 1.7 s when the file is not in the cache.
 - An index makes a page fast, not a read of everything. In index order each row comes from another place of the file: reading
-  all 100,000 links, as the *Needs attention* filter does, takes 5.5 s instead of 1.4 s when the file is not in the cache, before
-  they are parsed. So the filter still scans the table and sorts.
+  all 100,000 links that way took 5.5 s instead of 1.4 s when the file was not in the cache.
 
 One query was changed without a new index. When polling finds a changed record that already waits for a sweep, it raises the
 waiting job. SQLite looked for that job by its status and priority instead of its key and walked the whole backlog for each
 record: a page of 100 such records took 0.14 s with 20,000 jobs waiting, 2.6 s with 200,000 and 27 s with
 2,000,000. By the key it takes 0.7 ms at every size.
 
+### 8.2 One count of the daily statistics (JFSHD-226)
+
 The daily statistics were counted again every 4 seconds for each open Overview. Now all dashboards share one count, which the
 server keeps for 50 times the time it took, for a minute at most and never past midnight UTC (JFSHD-226). A shorter chart period gets
-the last days of a longer count. A count of 18 ms with 10,000 links still runs at each refresh, one of 255 ms with 100,000
-about every 15 seconds, and one of 3.3 s with 1,000,000 about once a minute, however many dashboards are open. Milliseconds, both versions
+the last days of a longer count. A count of 18 ms with 10,000 links still runs at each refresh, one of 261 ms with 100,000
+about every 15 seconds, and one of 3.2 s with 1,000,000 about once a minute, however many dashboards are open. Milliseconds, both versions
 on the same databases:
 
 | Case | 100,000 before | after | 1,000,000 before | after |
 | --- | ---: | ---: | ---: | ---: |
 | `GET /api/stats/daily?days=14` | 264 | 0.21 | 3,279 | 0.21 |
-| Overview open for 16 s | 1,174 | 351 | 13,446 | 626, with a count 3,875 |
+| Overview open for 16 s | 1,174 | 359 | 13,446 | 613, with a count 4,011 |
 
 The count itself did not become faster. Grouping the entries by run first, instead of counting distinct runs, took about 0.3 s
 longer with 1,000,000 links. Counting only today takes 0.2 s just after midnight UTC and about twice as long at the end of the day, so
 keeping the finished days is the next step if that pause matters. Two things change a finished day: the retention purge, and a later
 entry of a run that failed on it, mostly from a retry.
+
+### 8.3 The links of a rule in pages (JFSHD-227)
+
+The sweep, the resync and the save of a rule loaded all links of the rule with their metadata in one step, and the *Needs attention*
+filter the links of all rules. Milliseconds, both versions on the same databases. Before, a resync and a save were one block, and a
+sweep two, one for each direction:
+
+| Case | 100,000 before | after | longest stall | 1,000,000 before | after | longest stall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| sweep of the largest rule, active pairs | 3,218 | 2,571 | 103 | out of memory | 24,408 | 99 |
+| sweep of the largest rule, all pairs | 9,748 | 8,255 | 102 | out of memory | 84,305 | 1,052 |
+| resync of the largest rule | 1,746 | 5,997 | 100 | out of memory | 77,631 | 269 |
+| save of the largest rule, a status row changed | 826 | 486 | 492 | out of memory | 5,067 | 5,159 |
+| `GET /api/links` needs attention | 2,052 | 6.6 | 6.6 | out of memory | 72 | 72 |
+
+| Peak memory, MB | 100,000 before | after | 1,000,000 before | after |
+| --- | ---: | ---: | ---: | ---: |
+| sweep of the largest rule, active pairs | 1,053 | 197 | out of memory | 199 |
+| sweep of the largest rule, all pairs | 1,062 | 199 | out of memory | 201 |
+| resync of the largest rule | 601 | 240 | out of memory | 245 |
+| save of the largest rule, a status row changed | 1,063 | 214 | out of memory | 214 |
+| `GET /api/links` needs attention | 2,056 | 180 | out of memory | 173 |
+
+- **The sweep and the resync** read 500 links, queue them and give the event loop a turn. The resync takes longer in total than
+  before, because each page is a transaction of its own with a checkpoint after it. Its request still answers when every pair is
+  queued.
+- **A save that changes no mapping** reads no link. Switching the rule with 50,000 pairs on or off takes 3 ms instead of 0.9 s.
+- **A save with a changed mapping** stays one step: the links get the signatures of the rule as it was before the save, so nothing
+  may come in between. When links of an old version still lack them, the save also writes all links: 5.8 s and 270 MB with 50,000
+  pairs instead of 9.7 s and 3.1 GB.
+- **The *Needs attention* filter** reads the links with a flag in their metadata, through the index of the health report and a new
+  one for unfinished work, and those with a reserved comment or attachment.
+
+What the new index costs:
+
+- **The first start after the upgrade** creates it before the port opens: 0.6 s with 100,000 links and 10 s with 1,000,000, or up to
+  3.5 s and 11 s when the file was not in the cache. It reads the metadata of every link. The file hardly grows.
+- **Saving a link** did not become slower. It went from 0.17 to 0.09 ms, because its two statements are now prepared once and not for
+  each link; the index takes back about 0.01 ms of that.
+- **Deleting the rule with 50,000 links** and its 100,000 jobs took 4.1 s instead of 3.9 s.
 
 ## 9. What this means for the storage backend
 
@@ -350,17 +394,15 @@ Input for the decision on a PostgreSQL backend (JFSHD-131):
 
 - **Size alone is no reason to change the storage now.** The part that must keep up with the sync does so at every size
   measured, and the providers allow far fewer jobs than the queue can handle.
-- **The slow reads should be fixed first, whatever the storage.** PostgreSQL would run the same scans, and the reads that load
-  all links would fill the memory of the server just the same. An asynchronous driver would keep the event loop free during a
-  slow query. That is a real difference, but a slow query then is still slow for its caller. This point is reasoning, not a
-  measurement: no other database was benchmarked.
+- **The slow reads should be fixed first, whatever the storage.** PostgreSQL would run the same scans. An asynchronous driver
+  would keep the event loop free during a slow query. That is a real difference, but a slow query then is still slow for its
+  caller. This point is reasoning, not a measurement: no other database was benchmarked.
 - **Several server replicas, high availability and tenants remain reasons for a shared database.** This benchmark says nothing
   about them, and the database is only half of that work: Sync Hub allows one server process per database because the pair locks,
   the rate-limit pauses, the polling scheduler and the startup recovery live in the process. They would have to move out as well.
 
-The order suggested by the numbers: the reads of whole rules and the *Needs attention* filter in pages with only the columns they
-need (JFSHD-227), then parking without moving every job (JFSHD-228). The indexes (JFSHD-225) and one count of the daily statistics
-for all dashboards (JFSHD-226) came first. Measure again after each.
+The next step suggested by the numbers is parking without moving every job (JFSHD-228). The indexes (JFSHD-225), one count of the
+daily statistics for all dashboards (JFSHD-226) and the links of a rule in pages (JFSHD-227) came first. Measure again after each.
 
 ## 10. Limits of these numbers
 
@@ -370,4 +412,4 @@ for all dashboards (JFSHD-226) came first. Measure again after each.
   traces compete for the same event loop.
 - The data set is a model. Longer descriptions make every read of whole links slower and larger; other shares of open pairs and
   other log volumes shift the results.
-- Not measured: backups, the hourly retention purge, historical migration, rule saves, the size of the debug trace file.
+- Not measured: backups, the hourly retention purge, historical migration, the size of the debug trace file.

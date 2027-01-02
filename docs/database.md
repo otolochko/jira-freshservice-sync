@@ -871,6 +871,7 @@ The following database indexes are explicitly defined in [`AppDatabase.initSchem
 | `idx_sync_links_recent` | `sync_links` | `(last_synced_at DESC, id)` | The order of `GET /api/links` (`LINK_ORDER_SQL`): one page of the plain list without reading and sorting every link. |
 | `idx_sync_links_integration_recent` | `sync_links` | `(integration_id, last_synced_at DESC, id)` | The same for the links of one rule, and the newest pairs of the bulk preview. |
 | `idx_sync_links_flagged` | `sync_links` | `(integration_id) WHERE` the metadata names `missingRemote` or `creationRecoveryNeedsReview` (`FLAGGED_LINK_SQL`) | Partial index: the few links that the health report and the Inbox look for, without reading the metadata of every link. Keyed by rule only for the order of the reads: the marked links of a rule come in the order of the table. |
+| `idx_sync_links_pending` | `sync_links` | `(id) WHERE` the metadata names unfinished work (`PENDING_LINK_SQL`) | Partial index: with `idx_sync_links_flagged` and `side_effect_intents`, the links that the **Needs attention** filter of `GET /api/links` can list, without reading the metadata of every link. `linkState` decides. |
 | `idx_effect_marker` | `side_effect_intents` | `(integration_id, sync_link_id, marker)` | Looks up active side-effect markers on a link to prevent duplicate uploads/notes. |
 | `idx_synced_tasks_link` | `synced_tasks` | `(sync_link_id)` | Speeds up subtask lookups per sync link and cascade deletes. |
 | `idx_synced_tasks_jira` | `synced_tasks` | `(jira_subtask_key)` | Subtask lookups by key (the `UNIQUE (jira_connection_id, jira_subtask_key)` constraint serves the connection-scoped lookup). |
@@ -1482,10 +1483,13 @@ The first start with JFSHD-179 creates [`rule_folders`](#317-rule_folders) and a
 The first start with JFSHD-114 adds `integrations.on_remote_delete`, `remote_delete_close`, `on_comment_delete` and `synced_comments.source` with `ensureColumn`. `SCHEMA_VERSION` stays `3`; existing rules read the defaults, and existing comment rows have no `source` ([Sync Engine §20](sync-engine.md#deleted-comments-and-notes)).
 
 ### 2f. Indexes of the health report and the lists (no schema version change)
-The first start with JFSHD-225 creates `idx_sync_links_recent`, `idx_sync_links_integration_recent`, `idx_sync_links_flagged` and `idx_queue_status_type` ([Indexes](#4-indexes)) and drops `idx_queue_claim`: only the walk over the tiers used it, and `idx_queue_fair` starts with the two columns that walk needs, `status` and `priority`. `SCHEMA_VERSION` stays `3`. The port opens when the indexes are done ([how long it takes](performance.md#8-what-the-indexes-changed)). An earlier build leaves the new indexes alone and creates `idx_queue_claim` again, so a rollback of the program needs no database step.
+The first start with JFSHD-225 creates `idx_sync_links_recent`, `idx_sync_links_integration_recent`, `idx_sync_links_flagged` and `idx_queue_status_type` ([Indexes](#4-indexes)) and drops `idx_queue_claim`: only the walk over the tiers used it, and `idx_queue_fair` starts with the two columns that walk needs, `status` and `priority`. `SCHEMA_VERSION` stays `3`. The port opens when the indexes are done ([how long it takes](performance.md#81-indexes-jfshd-225)). An earlier build leaves the new indexes alone and creates `idx_queue_claim` again, so a rollback of the program needs no database step.
 
 - From about 200,000 jobs on, that earlier build needs a temporary file to create `idx_queue_claim`. In a container with a read-only root file system its start can end with `disk I/O error`; set `SQLITE_TMPDIR` to a writable directory there.
 - The server never runs `ANALYZE`. If somebody ran it on the file, run it again after this start: with statistics for the old indexes only, SQLite can prefer a new index where it is slower, and a claim then reads every waiting job.
+
+### 2g. Index of the links with unfinished work (no schema version change)
+The first start with JFSHD-227 creates `idx_sync_links_pending` ([Indexes](#4-indexes)). `SCHEMA_VERSION` stays `3`. It reads the metadata of every link once before the port opens: 0.6 s with 100,000 links, 10 s with 1,000,000, and longer when the file is not in the cache ([Performance](performance.md#83-the-links-of-a-rule-in-pages-jfshd-227)). An earlier build leaves the index alone, so a rollback of the program needs no database step.
 
 ### 3. ORM Mapping & Resilience
 Data reading methods (such as [`mapIntegrationRow()`](../src/db/database.ts)) provide safe defaults when parsing JSON columns:
