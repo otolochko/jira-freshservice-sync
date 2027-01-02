@@ -448,7 +448,7 @@ See [docs/architecture.md](docs/architecture.md) for detailed architecture diagr
 
 ### Prebuilt Image from GHCR (Recommended for Production)
 
-Every stable [GitHub Release](https://github.com/otolochko/jira-freshservice-sync/releases) publishes a multi-arch (`linux/amd64`, `linux/arm64`) Docker image to GitHub Container Registry (`ghcr.io/otolochko/jira-freshservice-sync`) tagged with `X.Y.Z`, `X.Y`, `X`, and `latest`. Pin an exact version (e.g. `:1.0.0`) or major line (`:1`) in production, and see [CHANGELOG.md](CHANGELOG.md) for release notes.
+Every stable [GitHub Release](https://github.com/otolochko/jira-freshservice-sync/releases) publishes a multi-arch (`linux/amd64`, `linux/arm64`) Docker image to GitHub Container Registry (`ghcr.io/otolochko/jira-freshservice-sync`) tagged with `X.Y.Z`, `X.Y`, `X`, and `latest`. Pin an exact version (e.g. `:3.1.0`) or major line (`:3`) in production, and see [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ```bash
 docker run -d \
@@ -458,13 +458,13 @@ docker run -d \
   -v "$(pwd)/data:/app/data" \
   -e MANAGEMENT_API_TOKEN=your_strong_random_string \
   -e LOG_LEVEL=info \
-  ghcr.io/otolochko/jira-freshservice-sync:1
+  ghcr.io/otolochko/jira-freshservice-sync:3
 ```
 
 ### Docker Compose (Build from Source)
 
 ```bash
-# Clone and configure (check out a release tag such as v1.0.0 for stable deployments)
+# Clone and configure (check out a release tag such as v3.1.0 for stable deployments)
 git clone https://github.com/otolochko/jira-freshservice-sync.git
 cd jira-freshservice-sync
 
