@@ -108,6 +108,7 @@ test('server starts, enforces the management token, serves security headers and 
 
     const health = await fetch(server.url('/api/health'));
     assert.equal(health.status, 200);
+    assert.equal(health.headers.get('connection'), 'keep-alive'); // Only a server that stops closes the connection with its answer.
     assert.equal((await health.json() as { status: string }).status, 'ok');
     for (const header of SECURITY_HEADERS) assert.ok(health.headers.get(header), `missing ${header}`);
     assert.equal(health.headers.get('x-frame-options'), 'DENY');
@@ -127,6 +128,34 @@ test('server starts, enforces the management token, serves security headers and 
     assert.ok(!server.output.includes(token), 'token must not be logged');
     await assert.rejects(fetch(server.url('/api/health')));
   } finally { await server.dispose(); }
+});
+
+test('a request that is still running at SIGTERM gets its answer: the queue claims nothing meanwhile, and the connection its client keeps does not hold the shutdown', TIMEOUT, async () => {
+  const token = randomToken();
+  const workerModule = pathToFileURL(path.resolve(here, '..', 'services', 'queue', compiled ? 'queueWorker.js' : 'queueWorker.ts')).href;
+  const server = await ServerProcess.start({ MANAGEMENT_API_TOKEN: token }, `
+    import { QueueWorker } from ${JSON.stringify(workerModule)};
+    const stop = QueueWorker.prototype.stop;
+    QueueWorker.prototype.stop = function () { process.stdout.write('QUEUE_STOP\\n'); return stop.call(this); };
+  `);
+  const socket = new net.Socket();
+  try {
+    await server.waitUntilListening();
+    let answer = '';
+    socket.on('data', chunk => { answer += chunk.toString(); });
+    socket.connect(server.port, '127.0.0.1');
+    // Without its body the request waits in the server.
+    socket.write(`POST /api/integrations/none/resync HTTP/1.1\r\nHost: sync\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n`);
+    await server.waitForOutput(/incoming request/);
+    assert.equal(server.child.kill('SIGTERM'), true);
+    await server.waitForOutput(/QUEUE_STOP/);
+    socket.write('{}');
+    assert.deepEqual(await exitWithin(server, 10_000), { code: 0, signal: null });
+    assert.match(answer, /\r\nconnection: close\r\n[^]*Integration none not found/);
+  } finally {
+    socket.destroy();
+    await server.dispose();
+  }
 });
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {

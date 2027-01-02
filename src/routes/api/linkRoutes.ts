@@ -33,7 +33,7 @@ export function registerLinkRoutes(fastify: FastifyInstance, { db, syncEngine, r
     const { attention, ...paging } = query.data;
     const { links, total } = db.listSyncLinks({
       ...paging,
-      filter: attention ? link => {
+      attention: attention ? link => {
         const state = linkState(link, effectsOf(link.integrationId).some(effect => effect.linkId === link.id));
         return state === 'NEEDS_REVIEW' || state === 'MISSING_REMOTE' || state === 'RECOVERY_PENDING';
       } : undefined

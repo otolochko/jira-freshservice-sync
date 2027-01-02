@@ -17,7 +17,7 @@ function fixture(mappings: any[]) {
   const jiraWrites: any[] = [];
   let drop = false;
   const db = { getJiraConnectionConfig: () => ({}), getFreshConnectionConfig: () => ({ platform: 'freshdesk' }), getIntegration: (id: string) => id === rule.id ? rule : null,
-    getAllIntegrations: () => [rule], getSyncLinksByIntegration: (_id: string) => [structuredClone(link)],
+    getAllIntegrations: () => [rule], syncLinkPages: (_id: string) => [[structuredClone(link)]],
     getSyncLinkById: (_integrationId: string, _linkId: string) => structuredClone(link),
     rekeyMovedJiraIssue: () => null, getSyncLinkByJiraKey: () => structuredClone(link), getSyncLinkByFreshId: () => structuredClone(link),
     saveSyncLink: (value: any) => { link = structuredClone(value); }, addLog: (_log: Parameters<AppDatabase['addLog']>[0]) => {} };
@@ -251,27 +251,27 @@ for (const provider of ['Jira', 'Freshworks'] as const) {
   });
 }
 
-test('enqueueResync throws for unknown integrations and integrations without usable connections', () => {
+test('enqueueResync throws for unknown integrations and integrations without usable connections', async () => {
   const f = fixture([]);
   f.engine.getClients = () => null;
-  assert.throws(() => f.engine.enqueueResync('missing'), { message: 'Integration missing not found' });
-  assert.throws(() => f.engine.enqueueResync('rule'), { message: 'Jira and Freshworks connections are required for resync' });
+  await assert.rejects(f.engine.enqueueResync('missing'), { message: 'Integration missing not found' });
+  await assert.rejects(f.engine.enqueueResync('rule'), { message: 'Jira and Freshworks connections are required for resync' });
 });
 
-test('enqueueResync queues all links and logs acceptance without reading either provider', (t) => {
+test('enqueueResync queues all links and logs acceptance without reading either provider', async (t) => {
   const f = fixture([]);
   const links = [f.link(), {
     ...f.link(), id: 'missing-remote', jiraIssueKey: 'P-2', freshTicketId: 8,
     metadata: { missingRemote: { since: '2026-01-02T00:00:00Z', error: 'Not found' } }
   }];
-  const lookup = t.mock.method(f.db, 'getSyncLinksByIntegration', () => links);
+  const lookup = t.mock.method(f.db, 'syncLinkPages', () => [links]);
   const enqueue = t.mock.fn((_id: string, _links: SyncLink[]) => ({ queued: 1, alreadyQueued: 1 }));
   Object.assign(f.db, { enqueueResyncLinks: enqueue });
   const addLog = t.mock.method(f.db, 'addLog');
   const getIssue = t.mock.method(f.jira, 'getIssue');
   const getTicket = t.mock.method(f.fresh, 'getTicket');
 
-  assert.deepEqual(f.engine.enqueueResync('rule'), { total: 2, queued: 1, alreadyQueued: 1 });
+  assert.deepEqual(await f.engine.enqueueResync('rule'), { total: 2, queued: 1, alreadyQueued: 1 });
   assert.deepEqual(lookup.mock.calls.map(call => call.arguments), [['rule']]);
   assert.deepEqual(enqueue.mock.calls.map(call => call.arguments), [['rule', links]]);
   assert.equal(getIssue.mock.callCount(), 0);

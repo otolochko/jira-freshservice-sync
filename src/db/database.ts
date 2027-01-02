@@ -366,6 +366,13 @@ export interface QueueListFilters {
 const FLAGGED_LINK_SQL = `instr(metadata, '"missingRemote"') > 0 OR instr(metadata, '"creationRecoveryNeedsReview"') > 0`;
 
 /**
+ * Superset of the links whose metadata lists unfinished work (`pendingWork`): each of its flags is a key that begins with
+ * `pending` and a capital letter, except the review flag above. An empty list of fields to retry is no work, and ordinary
+ * updates store one. linkState decides. idx_sync_links_pending has the same condition, so the same holds for a change of it.
+ */
+const PENDING_LINK_SQL = `replace(metadata, '"pendingJiraFields":[]', '') GLOB '*"pending[A-Z]*'`;
+
+/**
  * The order of the links list: newest sync first, never-synced links last (SQLite sorts NULL as the smallest value).
  * idx_sync_links_recent and idx_sync_links_integration_recent have it too, so a page is read without sorting all links;
  * a changed order needs new names for them as well.
@@ -811,6 +818,8 @@ function logEntryFilter(filters: LogRunFilters): { clauses: string[]; params: Ar
 export class AppDatabase {
   private db: Database.Database;
   private settingsKey: Buffer | null = null;
+  /** The statements of saveSyncLink. */
+  private linkStatements: Record<'mark' | 'save', Database.Statement> | null = null;
   /**
    * Key rotation at this start: how many stored secrets were re-encrypted from `previousEncryptionKey` to
    * `encryptionKey` (0 when none needed it), or null when no previous key was given.
@@ -1054,6 +1063,7 @@ export class AppDatabase {
       CREATE INDEX IF NOT EXISTS idx_sync_links_integration_recent ON sync_links(integration_id, ${LINK_ORDER_SQL});
       -- Keyed by rule, so the marked links of a rule are read in the order of the table and not from all over the file.
       CREATE INDEX IF NOT EXISTS idx_sync_links_flagged ON sync_links(integration_id) WHERE ${FLAGGED_LINK_SQL};
+      CREATE INDEX IF NOT EXISTS idx_sync_links_pending ON sync_links(id) WHERE ${PENDING_LINK_SQL};
 
       CREATE TABLE IF NOT EXISTS creation_intents (${CREATION_INTENTS_COLUMNS});
 
@@ -1988,7 +1998,8 @@ export class AppDatabase {
     if (rule.onRemoteDelete && rule.onRemoteDelete !== 'MARK_MISSING') return;
     if (!this.db.prepare('SELECT 1 FROM integrations WHERE id = ? AND on_remote_delete IS NOT NULL').get(rule.id)) return;
     this.db.prepare(`UPDATE sync_links SET metadata = json_remove(metadata, '$.missingRemote.policy', '$.missingRemote.notBefore')
-      WHERE integration_id = ? AND CASE WHEN json_valid(metadata) THEN metadata ->> '$.missingRemote.policy' END IN ('PENDING', 'FOUND')`).run(rule.id);
+      WHERE integration_id = ? AND (${FLAGGED_LINK_SQL})
+        AND CASE WHEN json_valid(metadata) THEN metadata ->> '$.missingRemote.policy' END IN ('PENDING', 'FOUND')`).run(rule.id);
   }
 
   /** The rule as a revision stores it. */
@@ -2076,14 +2087,16 @@ export class AppDatabase {
   private backfillLegacyConnectionIds(rule: IntegrationRule): void {
     if (!rule.jiraConnectionId && !rule.freshConnectionId) return;
     try {
+      // The + and unlikely() make SQLite look for these links and sub-tasks by their connection, also when the statistics of an ANALYZE
+      // say that all of them have the same one. Otherwise each save reads all links of the rule, or of all rules, to find none.
       if (rule.jiraConnectionId) {
-        this.db.prepare("UPDATE sync_links SET jira_connection_id = ? WHERE integration_id = ? AND jira_connection_id = ''").run(rule.jiraConnectionId, rule.id);
-        this.db.prepare(`UPDATE synced_tasks SET jira_connection_id = ? WHERE jira_connection_id = ''
-          AND sync_link_id IN (SELECT id FROM sync_links WHERE integration_id = ?)`).run(rule.jiraConnectionId, rule.id);
+        this.db.prepare("UPDATE sync_links SET jira_connection_id = ? WHERE +integration_id = ? AND unlikely(jira_connection_id = '')").run(rule.jiraConnectionId, rule.id);
+        this.db.prepare(`UPDATE synced_tasks SET jira_connection_id = ? WHERE unlikely(jira_connection_id = '')
+          AND +sync_link_id IN (SELECT id FROM sync_links WHERE integration_id = ?)`).run(rule.jiraConnectionId, rule.id);
         this.db.prepare("UPDATE creation_intents SET source_connection_id = ? WHERE integration_id = ? AND direction = 'JIRA_TO_FRESH' AND source_connection_id = ''").run(rule.jiraConnectionId, rule.id);
       }
       if (rule.freshConnectionId) {
-        this.db.prepare("UPDATE sync_links SET fresh_connection_id = ? WHERE integration_id = ? AND fresh_connection_id = ''").run(rule.freshConnectionId, rule.id);
+        this.db.prepare("UPDATE sync_links SET fresh_connection_id = ? WHERE +integration_id = ? AND unlikely(fresh_connection_id = '')").run(rule.freshConnectionId, rule.id);
         this.db.prepare("UPDATE creation_intents SET source_connection_id = ? WHERE integration_id = ? AND direction = 'FRESH_TO_JIRA' AND source_connection_id = ''").run(rule.freshConnectionId, rule.id);
       }
     } catch (error: any) {
@@ -2643,9 +2656,10 @@ export class AppDatabase {
    * Jira key (case-insensitive) or Freshworks ticket id equals it come before the partial matches.
    * `q` matches the Jira key as a case-insensitive substring; when it is all digits (optional leading `#`)
    * it also matches the Freshworks ticket id exactly or as a prefix. LIKE wildcards in `q` are escaped.
-   * `integrationId` keeps the links of that rule only (ANDed with the search).
+   * `integrationId` keeps the links of that rule only (ANDed with the search). `attention` keeps the links it returns true
+   * for; it is asked only about links with unfinished work, a review or a missing record in their metadata, or a reserved delivery.
    */
-  listSyncLinks(options: { q?: string; integrationId?: string; limit: number; offset: number; filter?: (link: SyncLink) => boolean }): { links: SyncLink[]; total: number } {
+  listSyncLinks(options: { q?: string; integrationId?: string; limit: number; offset: number; attention?: (link: SyncLink) => boolean }): { links: SyncLink[]; total: number } {
     const q = (options.q ?? '').trim();
     const where: string[] = [];
     const params: Array<string | number> = [];
@@ -2674,13 +2688,22 @@ export class AppDatabase {
     }
     const clause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     const exactFirst = exact.length ? `(${exact.join(' OR ')}) DESC, ` : '';
-    if (options.filter) {
-      // Evaluated in JS so the pending-work flags are listed in one place (pendingWork), not again in SQL. Every link is
-      // read, so the + keeps the table scan with a sort: in index order each row comes from another place of the file,
-      // which takes four times as long when it is not cached.
-      const all = (this.db.prepare(`SELECT * FROM sync_links ${clause} ORDER BY ${exactFirst}+${LINK_ORDER_SQL}`).all(...params, ...exactParams) as any[])
-        .map(row => this.syncLinkFromRow(row)).filter(options.filter);
-      return { links: all.slice(options.offset, options.offset + options.limit), total: all.length };
+    if (options.attention) {
+      // The + before the columns with an index leaves the few candidates as the only way to the links, and a plain UNION would
+      // read all links in the order of their ids to merge them. The candidates are read one by one, so the metadata of all
+      // of them is never in memory at once.
+      const ids = this.db.prepare(`SELECT id FROM sync_links WHERE id IN (SELECT id FROM sync_links WHERE ${FLAGGED_LINK_SQL}
+        UNION ALL SELECT id FROM sync_links WHERE ${PENDING_LINK_SQL} UNION ALL SELECT sync_link_id FROM side_effect_intents)
+        ${conditions.map(condition => `AND +${condition}`).join(' ')} ORDER BY ${exactFirst}+${LINK_ORDER_SQL}`).pluck().all(...params, ...exactParams) as string[];
+      const byId = this.db.prepare('SELECT * FROM sync_links WHERE id = ?');
+      const links: SyncLink[] = [];
+      let total = 0;
+      for (const id of ids) {
+        const link = this.syncLinkFromRow(byId.get(id));
+        if (!options.attention(link)) continue;
+        if (total++ >= options.offset && links.length < options.limit) links.push(link);
+      }
+      return { links, total };
     }
     const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM sync_links ${clause}`).get(...params) as { n: number }).n;
     const rows = this.db.prepare(`SELECT * FROM sync_links ${clause} ORDER BY ${exactFirst}${LINK_ORDER_SQL} LIMIT ? OFFSET ?`)
@@ -2688,9 +2711,34 @@ export class AppDatabase {
     return { links: rows.map(row => this.syncLinkFromRow(row)), total };
   }
 
+  /** All links of a rule at once, for tests. The server reads them with `syncLinkPages` (Project Pitfalls §58). */
   getSyncLinksByIntegration(integrationId: string): SyncLink[] {
     const rows = this.db.prepare('SELECT * FROM sync_links WHERE integration_id = ?').all(integrationId) as any[];
     return rows.map(row => this.syncLinkFromRow(row));
+  }
+
+  /**
+   * All links of a rule in pages, in the order they were created: with its metadata a link takes 5 to 10 KB of memory, and
+   * all links of a large rule more than the process has. A page is read when the caller asks for it, so the caller may write
+   * to the links or give the event loop a turn in between, and then sees what the others changed, but no pair linked after
+   * the first page: a resync would overwrite a pair that was linked without copying anything. A link whose metadata cannot be
+   * parsed comes without it, because an error would stop a sweep that has queued its first pages. `strict` is for a caller
+   * that writes the metadata back, and throws.
+   */
+  *syncLinkPages(integrationId: string, { size = 500, strict = false } = {}): Generator<SyncLink[], void> {
+    const newest = this.db.prepare('SELECT MAX(rowid) FROM sync_links WHERE integration_id = ?').pluck().get(integrationId) as number | null;
+    const page = this.db.prepare('SELECT rowid, * FROM sync_links WHERE integration_id = ? AND rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?');
+    for (let last = 0; last < (newest ?? 0);) {
+      const rows = page.all(integrationId, last, newest, size) as any[];
+      if (!rows.length) return;
+      yield rows.map(row => {
+        try { return this.syncLinkFromRow(row); } catch (error) {
+          if (strict) throw error;
+          return this.syncLinkFromRow({ ...row, metadata: null });
+        }
+      });
+      last = rows[rows.length - 1].rowid;
+    }
   }
 
   /**
@@ -3065,31 +3113,37 @@ export class AppDatabase {
   }
 
   saveSyncLink(link: SyncLink): void {
+    // Prepared once: the save of a rule can write every link of the rule in one step (initializeMappingSignatures), and the
+    // 30 KB that SQLite keeps for these two statements are freed only after that step.
+    const statements = this.linkStatements ??= {
+      mark: this.db.prepare(`SELECT CASE WHEN json_valid(metadata) THEN metadata -> '$.missingRemote' END AS mark
+        FROM sync_links WHERE jira_connection_id = (SELECT COALESCE(jira_connection_id, '') FROM integrations WHERE id = ?)
+          AND jira_issue_key = ?`),
+      save: this.db.prepare(`
+        INSERT INTO sync_links (
+          id, integration_id, jira_connection_id, fresh_connection_id, jira_issue_id, jira_issue_key, fresh_ticket_id,
+          jira_checksum, fresh_checksum, last_synced_at, metadata
+        ) VALUES (?, ?,
+          (SELECT COALESCE(jira_connection_id, '') FROM integrations WHERE id = ?),
+          (SELECT COALESCE(fresh_connection_id, '') FROM integrations WHERE id = ?),
+          ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
+        ON CONFLICT(jira_connection_id, jira_issue_key) DO UPDATE SET
+          integration_id = excluded.integration_id,
+          fresh_connection_id = excluded.fresh_connection_id,
+          jira_issue_id = excluded.jira_issue_id,
+          fresh_ticket_id = excluded.fresh_ticket_id,
+          jira_checksum = excluded.jira_checksum,
+          fresh_checksum = excluded.fresh_checksum,
+          last_synced_at = CURRENT_TIMESTAMP,
+          metadata = excluded.metadata
+      `)
+    };
     // The "record not found" mark belongs to setSyncLinkMissingRemote: an update keeps the stored mark, so a copy of the
     // link read before the mark was set or cleared (a run of the pair in another queue slot) cannot undo it.
-    const stored = this.db.prepare(`SELECT CASE WHEN json_valid(metadata) THEN metadata -> '$.missingRemote' END AS mark
-      FROM sync_links WHERE jira_connection_id = (SELECT COALESCE(jira_connection_id, '') FROM integrations WHERE id = ?)
-        AND jira_issue_key = ?`).get(link.integrationId, link.jiraIssueKey) as { mark: string | null } | undefined;
+    const stored = statements.mark.get(link.integrationId, link.jiraIssueKey) as { mark: string | null } | undefined;
     const missingRemote = stored?.mark ? JSON.parse(stored.mark) ?? undefined : undefined;
     const metadata = stored && (missingRemote || link.metadata?.missingRemote) ? { ...link.metadata, missingRemote } : link.metadata;
-    this.db.prepare(`
-      INSERT INTO sync_links (
-        id, integration_id, jira_connection_id, fresh_connection_id, jira_issue_id, jira_issue_key, fresh_ticket_id,
-        jira_checksum, fresh_checksum, last_synced_at, metadata
-      ) VALUES (?, ?,
-        (SELECT COALESCE(jira_connection_id, '') FROM integrations WHERE id = ?),
-        (SELECT COALESCE(fresh_connection_id, '') FROM integrations WHERE id = ?),
-        ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
-      ON CONFLICT(jira_connection_id, jira_issue_key) DO UPDATE SET
-        integration_id = excluded.integration_id,
-        fresh_connection_id = excluded.fresh_connection_id,
-        jira_issue_id = excluded.jira_issue_id,
-        fresh_ticket_id = excluded.fresh_ticket_id,
-        jira_checksum = excluded.jira_checksum,
-        fresh_checksum = excluded.fresh_checksum,
-        last_synced_at = CURRENT_TIMESTAMP,
-        metadata = excluded.metadata
-    `).run(
+    statements.save.run(
       link.id,
       link.integrationId,
       link.integrationId,

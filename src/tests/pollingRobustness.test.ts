@@ -24,7 +24,7 @@ function fixture(ids = ['A', 'B']) {
     getIntegration: (id: string) => rules.find(r => r.id === id),
     getOrCreatePollingState: (id: string) => ({ ...states.get(id)! }),
     enqueuePollingEntities: (_id: string, _dir: string, keys: string[]) => enqueued.push(...keys),
-    getSyncLinksByIntegration: () => [],
+    syncLinkPages: () => [],
     getLinkIdsWithSideEffectIntents: () => new Set<string>(),
     completePollingCycle: (id: string) => { completed.push(id); states.get(id)!.lastError = undefined; },
     failPollingCycle: (id: string, _dir: string, error: string) => { states.get(id)!.lastError = error; },
@@ -143,6 +143,24 @@ test('a completed cycle is recorded as a FULL scan; a Jira direction out of budg
   assert.equal(completions.length, 1, 'no second completion, partial or not');
   assert.match(String(failures[0]![2]), /Polling direction time budget exceeded; checkpoint retained/);
   assert.deepEqual(f.logs.map(log => log.status), ['FAILED'], 'no SKIPPED catch-up entry');
+});
+
+test('a linked sweep may take longer than the time budget; a scan that did starts no sweep (JFSHD-227)', async t => {
+  let clock = 1_700_000_000_000;
+  t.mock.method(Date, 'now', () => clock);
+  const f = fixture(['A']);
+  f.states.get('A')!.lastReconciledAt = '2000-01-01T00:00:00Z';
+  let pages = 0;
+  f.db.syncLinkPages = function* () { while (pages < 2) { pages++; clock += 1500; yield [{ id: 'l', jiraIssueKey: `A-${pages}` }]; } } as any;
+  const polling = new PollingService(f.db as any, f.engine as any, { directionBudgetMs: 1000 });
+  await polling.runOnce(new Date(clock));
+  assert.deepEqual([f.enqueued, f.completed, f.states.get('A')!.lastError], [['A-1', 'A-2'], ['A'], undefined]);
+
+  pages = 0;
+  f.client.searchIssues = async () => { clock += 1500; return { issues: [], isLast: true }; };
+  await polling.runOnce(new Date(clock));
+  assert.deepEqual([pages, f.completed], [0, ['A']]);
+  assert.match(f.states.get('A')!.lastError!, /Polling direction time budget exceeded; checkpoint retained/);
 });
 
 test('repeated identical failures log once and alert at threshold', async () => {

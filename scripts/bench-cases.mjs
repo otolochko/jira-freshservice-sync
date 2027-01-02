@@ -58,6 +58,12 @@ async function get(ctx, url) {
   return response;
 }
 
+async function post(ctx, url, payload) {
+  const response = await ctx.app.inject({ method: 'POST', url, payload, headers: { authorization: `Bearer ${TOKEN}` } });
+  assert.ok(response.statusCode < 300, `POST ${url}: ${response.body.slice(0, 500)}`);
+  return response;
+}
+
 /** A case that sends the same GET requests, one after the other; `urls` may depend on the number of links. */
 function requests(name, group, urls, state = 'steady') {
   return {
@@ -123,22 +129,27 @@ function completeCycle(ctx, ruleId, direction, cursor, completedAt) {
   ctx.db.completePollingCycle(ruleId, direction, cursor.toISOString(), completedAt.toISOString(), nextRunAt, true, true);
 }
 
-/**
- * One scheduler pass over the requested rules; returns its duration and throws when a cycle failed. The longest time the
- * event loop did not turn during any pass is kept in `ctx.stallMs`.
- */
-async function pollingPass(ctx, ruleIds, directions, now = new Date()) {
+/** Runs `work` and returns its duration. The longest time the event loop did not turn during it is kept in `ctx.stallMs`. */
+async function withStall(ctx, work) {
   const delay = monitorEventLoopDelay({ resolution: 1 });
   delay.enable();
   await sleep(5);
   const start = performance.now();
-  for (const id of ruleIds) ctx.polling.requestPoll(id, directions);
-  await ctx.polling.runOnce(now);
+  await work();
   const ms = performance.now() - start;
   // The monitor records a block on the first turn after it.
   await sleep(5);
   delay.disable();
   ctx.stallMs = Math.max(ctx.stallMs ?? 0, delay.max / 1e6);
+  return ms;
+}
+
+/** One scheduler pass over the requested rules; returns its duration and throws when a cycle failed. */
+async function pollingPass(ctx, ruleIds, directions, now = new Date()) {
+  const ms = await withStall(ctx, () => {
+    for (const id of ruleIds) ctx.polling.requestPoll(id, directions);
+    return ctx.polling.runOnce(now);
+  });
   const errors = ctx.db.getPollingStates().filter(state => state.lastError).map(state => `${state.integrationId} ${state.direction}: ${state.lastError}`);
   assert.deepEqual(errors, [], 'a polling cycle failed');
   return ms;
@@ -196,7 +207,7 @@ export const CASES = [
     },
   },
   {
-    name: 'queue a sweep page of 250 waiting records', group: 'Queue', state: 'backlog', writes: true,
+    name: 'queue 250 waiting sweep records', group: 'Queue', state: 'backlog', writes: true,
     run(ctx) {
       const keys = takeBigRuleLinks(ctx, 250).map(link => link.jiraKey);
       const { ms, result } = timed(() => ctx.db.enqueuePollingEntities(BIG_RULE, 'JIRA_TO_FRESH', keys, { priority: QUEUE_PRIORITY.SWEEP }));
@@ -330,14 +341,21 @@ export const CASES = [
   linkedSweep('sweep of the largest rule, all pairs', 72 * HOUR_MS, 1),
   {
     name: 'resync of the largest rule', group: 'Polling', state: 'steady', writes: true, once: true,
-    run(ctx) {
-      // What POST /api/integrations/:id/resync runs synchronously (SyncEngine.enqueueResync).
-      const { ms, result } = timed(() => {
-        const links = ctx.db.getSyncLinksByIntegration(BIG_RULE);
-        return { total: links.length, ...ctx.db.enqueueResyncLinks(BIG_RULE, links) };
-      });
-      assert.equal(result.queued + result.alreadyQueued, result.total);
+    setup: buildApp,
+    async run(ctx) {
+      let result;
+      const ms = await withStall(ctx, async () => { result = (await post(ctx, `/api/integrations/${BIG_RULE}/resync`)).json(); });
+      assert.ok(result.total > 0 && result.queued + result.alreadyQueued === result.total);
       return ms;
+    },
+  },
+  {
+    // A save that changes a mapping reads every pair of the rule for its mapping signatures before the new rule is stored.
+    name: 'save of the largest rule, a status row changed', group: 'Polling', state: 'steady', writes: true,
+    setup: buildApp,
+    run(ctx, index) {
+      const { statusMappings: [first, ...others], ...rule } = ctx.db.getIntegration(BIG_RULE);
+      return withStall(ctx, () => post(ctx, '/api/integrations', { ...rule, statusMappings: [{ ...first, freshStatus: index % 2 ? 2 : 3 }, ...others] }));
     },
   },
 ];

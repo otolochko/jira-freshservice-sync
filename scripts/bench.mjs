@@ -74,6 +74,24 @@ export function renderMarkdown({ startedAt, environment, sizes, results }) {
   return output.join('\n');
 }
 
+/**
+ * Waits until a copy is on the disk, and puts it into the file cache in the place of its source. Without that a case also
+ * measures the writing of its own copy, or reads a large copy from the disk.
+ */
+function settle(source, copy) {
+  const fd = fs.openSync(copy, 'r+');
+  try {
+    fs.fsyncSync(fd);
+    try {
+      execFileSync('dd', [`if=${source}`, 'iflag=nocache', 'count=0'], { stdio: 'ignore' });
+    } catch { /* no GNU dd: the source stays in the cache */ }
+    const chunk = Buffer.allocUnsafe(1 << 24);
+    while (fs.readSync(fd, chunk) > 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** Calls `work` with a private copy of a database, `<source>.copy`, removed afterwards, also on SIGINT. */
 export async function withWorkCopy(source, work) {
   const { removeDatabase } = await import('./bench-seed.mjs');
@@ -87,7 +105,9 @@ export async function withWorkCopy(source, work) {
   try {
     removeDatabase(copy);
     for (const suffix of ['', '-wal']) {
-      if (fs.existsSync(source + suffix)) fs.copyFileSync(source + suffix, copy + suffix, fs.constants.COPYFILE_FICLONE);
+      if (!fs.existsSync(source + suffix)) continue;
+      fs.copyFileSync(source + suffix, copy + suffix, fs.constants.COPYFILE_FICLONE);
+      settle(source + suffix, copy + suffix);
     }
     return await work(copy);
   } finally {
@@ -140,7 +160,9 @@ async function measure(testCase, file, links, tooSlowMs) {
   while (testCase.once && outcomes.length < 3 && outcomes.at(-1).medianMs < tooSlowMs);
   if (outcomes.length === 1 || outcomes.at(-1).status !== 'ok') return outcomes.at(-1);
   outcomes.sort((a, b) => a.medianMs - b.medianMs);
-  return { ...outcomes[1], samples: outcomes.length, p95Ms: outcomes.at(-1).medianMs, maxMs: outcomes.at(-1).medianMs };
+  const slowest = outcomes.at(-1).medianMs;
+  return { ...outcomes[1], samples: outcomes.length, p95Ms: slowest, maxMs: slowest,
+    ...(outcomes[1].stallMs !== undefined && { stallMs: Math.max(...outcomes.map(outcome => outcome.stallMs)) }) };
 }
 
 async function describeEnvironment(dir) {

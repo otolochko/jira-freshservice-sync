@@ -153,7 +153,7 @@ test('sweeps of a deleted Jira issue alert once, log once and then queue nothing
 const restoreCases: Array<[string, (w: ReturnType<typeof world>) => Promise<unknown>]> = [
   ['a surviving-side discovery job', w => w.fromJira('POLL_SYNC')],
   ['a manual sync', w => w.fromJira('MANUAL_SYNC')],
-  ['a RESYNC_LINK job', async w => { w.engine.enqueueResync('rule'); await w.drain(); }]
+  ['a RESYNC_LINK job', async w => { await w.engine.enqueueResync('rule'); await w.drain(); }]
 ];
 for (const [name, act] of restoreCases) {
   test(`restore: ${name} clears the mark once the ticket is readable again, and the next sweep includes the pair`, async t => {

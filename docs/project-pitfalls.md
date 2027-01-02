@@ -924,10 +924,10 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   - **Check:** `searchIssues` in `src/services/jira/jiraClient.ts`; the JFSHD-188 tests in `jiraClient.test.ts`,
     `polling.test.ts`, `migrationEngine.test.ts` and `reconcileLinksEngine.test.ts`.
 - **A page and a checkpoint belong to the connection they were read from (JFSHD-147):** `isActive` in
-  `pollingService.ts`, checked after every provider await, also requires that the rule still reads the direction's
-  source side from the connection the cycle polls; the enqueue and `completePollingCycle` follow it with no `await`
-  between. It is also checked before a direction's `getOrCreatePollingState`, and the scan re-reads each rule before it
-  uses it (the list is read once per pass): a stale copy would create again the row a save just deleted, seeded at the
+  `pollingService.ts`, checked after every provider await and after each page of a linked sweep, also requires that the
+  rule still reads the direction's source side from the connection the cycle polls; the enqueue and
+  `completePollingCycle` follow it with no `await` between. It is also checked before a direction's
+  `getOrCreatePollingState`, and the scan re-reads each rule before it uses it (the list is read once per pass): a stale copy would create again the row a save just deleted, seeded at the
   pass start, and a later first assignment keeps that row (a deleted rule's row even fails on its foreign key). A late failure of the old connection records nothing (no `lastError`, log entry, streak or alert). A save
   that moves the rule away from a stored connection (`dropWorkOfMovedConnections` in `saveIntegration`) deletes the
   rule's `PENDING`/`FAILED` `POLL_SYNC` and `MANUAL_SYNC` jobs of that side and that side's `polling_state` row, so the
@@ -947,6 +947,25 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
     `src/tests/concurrentOperations.test.ts` (through the route with a real worker: a move refused while a job of the
     rule runs deletes nothing; a waiting job of the side that did not move runs through the new connection, and its
     pair belongs to it).
+- **A linked sweep reads, decides and queues one page in one step (JFSHD-227):** `syncLinkPages` reads 500 links, the sweep
+  queues the due ones in one transaction, and only then the event loop gets a turn and `isActive` is asked again. Never
+  carry links or ids over a turn and never read the pages ahead. `SyncEngine.enqueueResync` does the same without
+  `isActive`: a deleted rule has no links left to read. The pages end with the newest link of the start. A link whose
+  metadata cannot be parsed is queued like an active one, so the sweep goes on and only the job of that pair fails, with an
+  alert, until the row is repaired. An error would end the cycle after its first pages, and each retry would sweep them again.
+  - **Why:** an unlink deletes the waiting jobs of the pair (§17). A `POLL_SYNC` job queued after it from an older read is the
+    discovery of an unlinked record, and its run creates a second counterpart. A resync writes every field, so a pair linked
+    after the request must not get its job: a manual link promises to copy nothing (§17).
+  - **Rule:** the time budget of a direction is for its provider requests. It is checked before the sweep: a sweep that
+    failed its cycle by its own length would be repeated by every cycle.
+  - **Known remainders:** SQLite gives the row number of the newest link again after that link was unlinked. A pair linked
+    right after it, while a resync still queues its pages, takes the number and gets a job. Everything else that reads a link
+    still fails on damaged metadata: discovery looks up the link of each listed ticket, so after an update of such a ticket
+    every rule that polls its Freshworks connection fails that direction until the row is repaired, and *Synced issues* and a
+    save that changes a mapping of the rule answer 500.
+  - **Check:** `src/tests/linkPages.test.ts` (a turn after each page, a pair linked or unlinked and a rule disabled, turned,
+    deleted or held or the server stopped between two pages, the same for the resync), `src/tests/pollingRobustness.test.ts`
+    (the budget).
 - **`isActive` covers only what a queued job cannot check again (JFSHD-153):** the connection, the direction and the
   enabled flag. A change of the rule's scope during a request (Jira project or issue type, Freshworks routing) is not
   checked there: the page is filtered and queued with the rule as the cycle read it, and the handler applies the rule
@@ -1262,7 +1281,9 @@ we sent earlier, each round trip uploads a new copy (the worst kind of loop — 
   `side_effect_intents` for the link. The
   metadata flags are listed once, in `pendingWork` (`src/services/sync/linkSnapshots.ts`), which `isClosedLink` and
   the dashboard state use. When a new pending flag is added to `SyncLinkMetadata`, add it to `pendingWork` in the
-  same change, and its dashboard text to `linkPendingText` (`src/web/parts/links.ts`).
+  same change, its dashboard text to `linkPendingText` (`src/web/parts/links.ts`), and an example to
+  `src/tests/linkPages.test.ts`. Its key begins with `pending` and a capital letter: **Needs attention** finds the links
+  with unfinished work by that (`PENDING_LINK_SQL`), so a flag with another name would be missing there.
 - **Why:** the closed group runs once a day by default and can be switched off. Unfinished work on a closed pair
   (a rejected Jira field, an image repair, a reserved comment) would otherwise wait that long or forever, because
   nothing else re-runs a pair whose update date does not move.
@@ -3609,14 +3630,23 @@ one never ends the other.
   stops all claims and calls `terminate()` once.
 - **Rule:** the `missingRemote` mark is changed only by `setSyncLinkMissingRemote`; `saveSyncLink` keeps the stored
   one, so a run that saves a copy of the link read before another slot set or cleared the mark cannot undo it (§14).
-- **Rule:** shutdown (`src/server.ts`) starts `queueWorker.stop()` first, whose synchronous part stops every slot's
-  claims, then stops pacing (`rateLimitPause.stop()`) and drains polling, then awaits the queue drain with the
-  migration drain. Stopping pacing while slots could still claim would let a job start unpaced during the drain. The
-  60 s forced exit covers the slowest running job.
+- **Rule:** shutdown (`src/server.ts`) starts `queueWorker.stop()` first, at the signal, whose synchronous part stops every
+  slot's claims. When the last connection is closed (`onClose`), it stops pacing (`rateLimitPause.stop()`) and drains polling,
+  then awaits the queue drain with the migration drain. Stopping pacing while slots could still claim would let a job start
+  unpaced during the drain, and a job claimed while a request still runs could be cut: the 60 s until the forced exit count
+  from the signal and cover the slowest running job.
+- **Rule:** an answer that begins during the shutdown carries `Connection: close` (the `onSend` hook in `src/server.ts`).
+  Fastify runs `onClose` only when the last connection is closed, and it closes the idle ones once, at the signal. A browser
+  keeps its connection, so a request that was running at the signal (a resync of a large rule, a bulk preview) would hold the
+  shutdown for 72 s, and the forced exit would come first.
 - **Known remainders:**
   - A watchdog exit takes the jobs of the other slots with it: their claimed attempts count at the next start, a job on
     its last attempt becomes `FAILED` (`Interrupted job exhausted its retry budget`), and an interrupted creation goes
     to marker recovery (§5, §7).
+  - Two kinds of connection still hold a shutdown until the forced exit with code 1: one whose download (backup, log or trace
+    export, migration items) had begun before the signal, so its headers were already sent, and one that never sent a request,
+    which Node.js does not count as idle. The queue has stopped by then, so this delays the end but cuts no job. A timer that
+    calls `closeIdleConnections()` is no way out: it cuts off the end of a download that a slow client has not read yet.
   - The slots share each site's pacing budget and can each meet the same 429 (§20); lower `QUEUE_CONCURRENCY` for low
     rate-limit plans.
   - Attachment transfers buffer up to 25 MB per download, so peak memory grows with `QUEUE_CONCURRENCY`.
@@ -3637,7 +3667,8 @@ one never ends the other.
 - **Check:** `src/tests/queueConcurrency.test.ts` (slots, drain, watchdog, log runs, busy waits, background cap, both
   fairness rules), `src/tests/queueFairness.test.ts` (tiers, claim order, upgrade), `src/tests/staleSourceRead.test.ts`
   (read guards, the id lock across same-site connections), `src/tests/missingRemoteProbe.test.ts` (saves of copies
-  read before the mark or the clear), `src/tests/serverLifecycle.test.ts` (QUEUE_CONCURRENCY wiring, shutdown order),
+  read before the mark or the clear), `src/tests/serverLifecycle.test.ts` (QUEUE_CONCURRENCY wiring, shutdown order,
+  a request that runs at the signal),
   `src/tests/queuePriority.test.ts`, `src/tests/lockRelease.test.ts`, `src/tests/concurrentOperations.test.ts` (real
   engine and worker with two slots: a manual and a discovery job of one unlinked record, a migration item and a
   discovery job in either order, both directions of one pair; one counterpart, no attempt used, no echo).
@@ -4036,6 +4067,8 @@ docs/configuration.md §4.5 and §19 above.
   key, webhook URL or signing secret (a secret only as `set`, `replaced`, `kept` or `cleared`; a destination's from what
   the write stored, never from the request, whose blank or ignored fields would read as kept or set). The hook never
   throws and never changes the response.
+- **Known remainder:** Fastify runs `onResponse` only when the answer was sent. A request whose client left before (a
+  closed tab, a proxy timeout) is carried out and has no audit row.
 - **Rule:** a helper shared by routes that answers with `reply` also sets the audit details; the route returns what the
   helper returned and never looks into it. `reply` is thenable: awaited after `send` it gives `undefined`, and the
   `TypeError` that follows is only a line in the server log, because the client already has its answer. A route suite
@@ -4924,9 +4957,10 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   from agents who have no Jira user. If a run that sends nothing recorded the mapping of now, a row removed and restored
   later (a rollback) would look changed and overwrite such values, and a new row equal to the guess would never be sent.
 - **Upgrade:** a link saved by an earlier version gets the missing mappings from its next run with an unchanged checksum, or
-  from `initializeMappingSignatures` before the next save of its rule (per field, only where that field's signature equals
-  the stored rule's: a differing one means a replay is already pending). Until then any edit re-sends the value if a row
-  maps it.
+  from `initializeMappingSignatures` before the next save of its rule that changes a mapping (per field, only where that
+  field's signature equals the stored rule's: a differing one means a replay is already pending). Until then any edit
+  re-sends the value if a row maps it. A save that keeps every mapping signature (a new name, on or off, the schedule)
+  reads no link (JFSHD-227): what would be recorded depends on nothing else, so the next edit still records the same.
 - **Check:** `src/tests/statusMatrixReplay.test.ts` (status), `src/tests/priorityUserReplay.test.ts` (priority and
   assignee).
 - **Known remainders:**
@@ -5425,21 +5459,34 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 
 - **Rule:** SQLite runs on the event loop of the one server process, so a query stops HTTP, polling and every queue slot until
   it returns. Code that runs on a timer, in the health report or for a dashboard page finds its rows through an index, or
-  walks a bounded window (§27). It never searches or parses the `metadata` of all links, and never loads all links of a
-  rule to use a few columns.
-- **Rule:** an index and its query take their condition or order from one constant (`FLAGGED_LINK_SQL`, `LINK_ORDER_SQL`),
-  because SQLite uses a partial index only for a query that repeats its condition. A stored database keeps the index it has:
-  `CREATE INDEX IF NOT EXISTS` looks at the name only. So a changed constant needs a new index name and a `DROP` of the old
-  one, and no test notices when that is forgotten, because the tests create their databases anew.
-- **Rule:** an index in the order of a list is for one page. A query that reads every row keeps the table scan and sorts (the
-  `+` in `listSyncLinks`): in index order each row comes from another place of the file, which took 5.5 s instead of 1.4 s
-  for 100,000 links that were not in the file cache.
+  walks a bounded window (§27). It never searches or parses the `metadata` of all links.
+- **Rule:** work that needs every link of a rule reads them with `syncLinkPages` (500 at a time) and gives the event loop a
+  turn after each page, if nothing forbids it (§8). A save that changes a mapping does: the signatures of the links have to
+  be recorded before the new rule is stored (§49), so there the pages only save memory. `getSyncLinksByIntegration` reads
+  all links at once and is for tests.
+- **Rule:** a step that writes many links runs the same prepared statements for all of them (`saveSyncLink`). SQLite keeps
+  about 30 KB for the two statements of a link, and Node.js frees them only after the step: a rule save that had to complete
+  50,000 links took 1.4 GB for statements alone.
+- **Rule:** an index and its query take their condition or order from one constant (`FLAGGED_LINK_SQL`, `PENDING_LINK_SQL`,
+  `LINK_ORDER_SQL`), because SQLite uses a partial index only for a query that repeats its condition. A stored database
+  keeps the index it has: `CREATE INDEX IF NOT EXISTS` looks at the name only. So a changed constant needs a new index name
+  and a `DROP` of the old one, and no test notices when that is forgotten, because the tests create their databases anew.
+- **Rule:** an index in the order of a list is for one page. A query that reads every row is faster with a table scan and a
+  sort (a `+` before the column of the order keeps SQLite from the index): in index order each row comes from another place
+  of the file, which took 5.5 s instead of 1.4 s for 100,000 links that were not in the file cache.
+- **Rule:** the condition of an index uses only text functions that every SQLite knows. The `sqlite3` program of a host
+  reads all index definitions before its first statement. One older than 3.38 does not know `->` and would refuse the whole
+  file, in the middle of a [restore](deployment.md#restore-procedure). A JSON function also fails on a row that is not valid
+  JSON: the index is then not created, and the server does not start.
 - **Rule:** every index is written with each change of its columns, and a queue job changes its status several times. Look
   first for an index that a new one makes redundant (`idx_queue_status_type` took the place of `idx_queue_claim`).
 - **Rule:** read the plan of a statement that has both an equality and a range. The server never runs `ANALYZE`, and without
   statistics SQLite prefers an index with a range on its second column to the index of the key. Raising a waiting job by its
   `dedup_key` walked the whole backlog that way: a discovery page of 100 waiting records took 2.6 s with 200,000 waiting jobs.
-  A `+` before the column of the range (`+priority > ?`) leaves only the key, and the page takes 0.7 ms.
+  A `+` before the column of the range (`+priority > ?`) leaves only the key, and the page takes 0.7 ms. Of two equalities it
+  took the wrong one as well: every save of a rule looked for its links without a connection by the rule, and read all of
+  them to find none (`backfillLegacyConnectionIds`). An operator can run `ANALYZE` all the same. Its statistics say there that
+  every link has the same connection, and SQLite scans the table; `unlikely()` around the comparison keeps the index.
 - **Rule:** a number that no index can answer and that every dashboard asks for on a timer is counted once for all of them
   and reused for a multiple of the time its count took, for a minute at most (`src/routes/api/dailyStatsCache.ts`,
   JFSHD-226). A slow count then runs rarely, and a fast one still gives current numbers; a fixed lifetime would make a small
@@ -5453,7 +5500,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   every 16 seconds, took 1.4 s with 100,000 links and 13 s with 1,000,000, because it searched the metadata of every link
   for two flags. A partial index on the same condition and one on `queue_jobs(status, type)` brought it to 0.02 s and
   0.08 s (JFSHD-225). The links of a rule take about 10 KB of memory each while they are loaded, so the sweep of a rule with
-  500,000 pairs exceeds the default heap limit of Node.js and ends the server process.
+  500,000 pairs exceeded the default heap limit of Node.js and ended the server process, again after every restart; one of
+  50,000 stopped the server for 3 s at a time (JFSHD-227).
 - **Known remainders:** the present code breaks the rule in the places listed in
   [Performance §7](performance.md#7-what-limits-a-large-installation). They are fine at 10,000 links. Do not copy
   them, and take a place off that list when it is fixed.
@@ -5461,7 +5509,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   can grow with the links, jobs or log entries gets a case in `scripts/bench-cases.mjs`. `scripts/bench.test.mjs` runs
   every case in CI but checks no timing. `src/tests/queryPlans.test.ts` checks the query plans of the health report, the lists
   and the claim; it takes the statements from the calls themselves. `src/tests/dailyStats.test.ts` checks how long a count is
-  reused, the periods, midnight UTC, a clock that was set back and the purge.
+  reused, the periods, midnight UTC, a clock that was set back and the purge. `src/tests/linkPages.test.ts` checks the pages,
+  their turns and which links the attention list looks at.
 
 ## 59. A request body is checked only when its route is in the schema table
 

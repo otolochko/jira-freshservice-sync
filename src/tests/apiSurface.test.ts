@@ -150,7 +150,7 @@ test('integration lifecycle: create, read, list, update keeps id and createdAt, 
 test('resync requires the token, turns enqueue errors into 400 and returns queue counts with 202', async () => {
   const calls: string[] = [];
   const f = await fixture({ syncEngine: {
-    enqueueResync: (id: string) => {
+    enqueueResync: async (id: string) => {
       calls.push(id);
       if (id === 'missing') throw new Error('Integration missing not found');
       return { total: 3, queued: 2, alreadyQueued: 1 };
