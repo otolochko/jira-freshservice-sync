@@ -25,7 +25,7 @@ wait until it returns. So the question for each operation is how long it blocks 
 | ---: | --- |
 | 10,000 | Works well. No regular block is longer than 0.1 s. |
 | 100,000 | Works well. The sweep of a rule with 50,000 pairs takes 1.8 s for the open pairs and 4.8 s for all, but blocks the server for only 0.05 s at a time while the disk keeps up ([§6.4](#64-polling-sweep-and-resync)). Longer blocks: the chart of an open Queue page (0.2 s every 10 seconds), counting the daily statistics for an open Overview page (0.3 s about every 15 seconds), saving such a rule with a changed mapping (0.5 s) or deleting it (4.1 s), and an HTTP 429 with 200,000 waiting jobs (1.4 s). |
-| 1,000,000 | Works, with long pauses. While an Overview page is open, counting the daily statistics blocks the server for 3.2 s about once a minute, or for 7.1 s when the charts show 90 days. Saving a rule with 500,000 pairs and a changed mapping blocks it for 5.1 s, deleting that rule for 121 s, and an HTTP 429 with 2,000,000 waiting jobs for 15 s. |
+| 1,000,000 | Works, with long pauses. While an Overview page is open, counting the daily statistics blocks the server for 3.2 s about once a minute, or for 7.1 s when the charts show 90 days. The sweep of all pairs of a rule with 500,000, once a day by default, takes 67 s, and its slowest page blocked the server for 3.1 s ([§6.4](#64-polling-sweep-and-resync)). Saving such a rule with a changed mapping blocks it for 5.1 s, deleting it for 121 s, and an HTTP 429 with 2,000,000 waiting jobs for 15 s. |
 
 - **The sync path does not depend on the size.** Claiming and completing a job takes 0.73 ms, finding a pair 0.06 ms,
   saving one 0.10 ms and queueing 100 changed records 1.6 ms, with 10,000 links as with 1,000,000, also with two million
@@ -205,13 +205,16 @@ resync read and queue 500 pairs in one step and then give the event loop a turn,
 The save of a rule reads all its pairs in one step when a mapping changed, and none of them otherwise. Provider time is not
 included.
 
-How long the slowest page takes depends on the disk. A checkpoint of the write-ahead log waits until the changed pages of the
-database are written. It follows almost every page of a resync, every second page of a sweep of all pairs and every tenth of a sweep
-of the open pairs. Without checkpoints a resync of 50,000 pairs took 1.5 s instead of 3.2 s.
+How long the slowest page takes depends on the disk. A checkpoint of the write-ahead log waits until the changed blocks of the
+database file are written. It follows almost every page of a resync, every second page of a sweep of all pairs and every tenth of a
+sweep of the open pairs. Without checkpoints a resync of 50,000 pairs took 1.5 s instead of 3.2 s.
 
 The table shows runs in which the disk kept up; with 1,000,000 links it did so only in part. Every run starts with a new copy of the
 database, and after some tens of gigabytes written in a row the SSD of this laptop becomes several times slower for a while.
-Of 30 runs in a row with 100,000 links, 24 had no stall above 0.07 s. The other 6 took 14 to 20 s, with a stall of 2.4 to 3.4 s.
+In the full run of [§2](#2-running-the-benchmark), after the other cases, the sweeps of 50,000 pairs took 2.6
+and 8.3 s and the resync 6.0 s, with stalls of 0.1 s.
+Of 30 runs in a row with 100,000 links, ten of each of these three, 24 had no stall above 0.07 s. The
+other 6, three sweeps of all pairs and three resyncs, took 14 to 20 s, with a stall of 2.4 to 3.4 s.
 The version before JFSHD-227 took 20 s for the sweep of all pairs in that state, 17 s of it in one block.
 
 ### 6.5 Memory

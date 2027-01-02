@@ -3630,18 +3630,23 @@ one never ends the other.
   stops all claims and calls `terminate()` once.
 - **Rule:** the `missingRemote` mark is changed only by `setSyncLinkMissingRemote`; `saveSyncLink` keeps the stored
   one, so a run that saves a copy of the link read before another slot set or cleared the mark cannot undo it (§14).
-- **Rule:** shutdown (`src/server.ts`) starts `queueWorker.stop()` first, whose synchronous part stops every slot's
-  claims, then stops pacing (`rateLimitPause.stop()`) and drains polling, then awaits the queue drain with the
-  migration drain. Stopping pacing while slots could still claim would let a job start unpaced during the drain. The
-  60 s forced exit covers the slowest running job.
-- **Rule:** an answer sent during the shutdown carries `Connection: close` (the `onSend` hook in `src/server.ts`). Fastify
-  begins the order above only when the last connection is closed, and it closes the idle ones once, at the signal. A browser
+- **Rule:** shutdown (`src/server.ts`) starts `queueWorker.stop()` first, at the signal, whose synchronous part stops every
+  slot's claims. When the last connection is closed (`onClose`), it stops pacing (`rateLimitPause.stop()`) and drains polling,
+  then awaits the queue drain with the migration drain. Stopping pacing while slots could still claim would let a job start
+  unpaced during the drain, and a job claimed while a request still runs could be cut: the 60 s until the forced exit count
+  from the signal and cover the slowest running job.
+- **Rule:** an answer that begins during the shutdown carries `Connection: close` (the `onSend` hook in `src/server.ts`).
+  Fastify runs `onClose` only when the last connection is closed, and it closes the idle ones once, at the signal. A browser
   keeps its connection, so a request that was running at the signal (a resync of a large rule, a bulk preview) would hold the
-  shutdown for 72 s: the slots go on claiming, and the forced exit cuts their jobs.
+  shutdown for 72 s, and the forced exit would come first.
 - **Known remainders:**
   - A watchdog exit takes the jobs of the other slots with it: their claimed attempts count at the next start, a job on
     its last attempt becomes `FAILED` (`Interrupted job exhausted its retry budget`), and an interrupted creation goes
     to marker recovery (§5, §7).
+  - Two kinds of connection still hold a shutdown until the forced exit with code 1: one whose download (backup, log or trace
+    export, migration items) had begun before the signal, so its headers were already sent, and one that never sent a request,
+    which Node.js does not count as idle. The queue has stopped by then, so this delays the end but cuts no job. A timer that
+    calls `closeIdleConnections()` is no way out: it cuts off the end of a download that a slow client has not read yet.
   - The slots share each site's pacing budget and can each meet the same 429 (§20); lower `QUEUE_CONCURRENCY` for low
     rate-limit plans.
   - Attachment transfers buffer up to 25 MB per download, so peak memory grows with `QUEUE_CONCURRENCY`.
@@ -5460,8 +5465,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   be recorded before the new rule is stored (§49), so there the pages only save memory. `getSyncLinksByIntegration` reads
   all links at once and is for tests.
 - **Rule:** a step that writes many links runs the same prepared statements for all of them (`saveSyncLink`). SQLite keeps
-  about 20 KB for a prepared statement, and Node.js frees them only after the step: a rule save that had to complete 50,000
-  links took 1.4 GB for statements alone.
+  about 30 KB for the two statements of a link, and Node.js frees them only after the step: a rule save that had to complete
+  50,000 links took 1.4 GB for statements alone.
 - **Rule:** an index and its query take their condition or order from one constant (`FLAGGED_LINK_SQL`, `PENDING_LINK_SQL`,
   `LINK_ORDER_SQL`), because SQLite uses a partial index only for a query that repeats its condition. A stored database
   keeps the index it has: `CREATE INDEX IF NOT EXISTS` looks at the name only. So a changed constant needs a new index name
