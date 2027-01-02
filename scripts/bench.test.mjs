@@ -25,7 +25,7 @@ test('every case runs against the compiled code', async t => {
       const run = file => runCase(testCase, { file, links: LINKS, maxSamples: 1, budgetMs: 1 });
       const result = testCase.writes ? await withWorkCopy(files[testCase.state], run) : await run(files[testCase.state]);
       assert.equal(result.samples, 1);
-      for (const field of ['medianMs', 'p95Ms', 'maxMs', 'openMs', 'baseRssMb', 'peakRssMb', ...(/^(polling|discovery|sweep)/.test(testCase.name) ? ['stallMs'] : [])]) {
+      for (const field of ['medianMs', 'p95Ms', 'maxMs', 'openMs', 'baseRssMb', 'peakRssMb', ...(testCase.group === 'Polling' ? ['stallMs'] : [])]) {
         assert.ok(Number.isFinite(result[field]), field);
       }
     });

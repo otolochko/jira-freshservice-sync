@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { AppDatabase, connectionSiteKey } from '../../db/database.js';
 import { currentLogRun, withLogRun } from '../../db/logRun.js';
 import { JiraClient } from '../jira/jiraClient.js';
@@ -223,13 +224,17 @@ export class SyncEngine {
    * priority and assignee (JFSHD-216) that has none, when the link's signature of that field and direction is the stored
    * rule's: the mapping depends only on the value and the stored rows, so it is what the next run with unchanged rows would
    * record, and an edit saved right after an upgrade re-sends only the pairs whose own mapping it changes. A link whose
-   * signature differs (a replay already pending) keeps the earlier rule (Project Pitfalls §49).
+   * signature differs (a replay already pending) keeps the earlier rule (Project Pitfalls §49). When `next`, the rule about
+   * to be stored, keeps every mapping, no link is read: a later save that changes one still records the same.
    */
-  public initializeMappingSignatures(integrationId: string): void {
+  public initializeMappingSignatures(integrationId: string, next?: IntegrationRule): void {
     const integration = this.db.getIntegration(integrationId);
     if (!integration) return;
-    const stored = { jira: mappingSignatures(integration, 'JIRA_TO_FRESH'), fresh: mappingSignatures(integration, 'FRESH_TO_JIRA') };
-    for (const link of this.db.getSyncLinksByIntegration(integrationId)) {
+    const signatures = (rule: IntegrationRule) => ({ jira: mappingSignatures(rule, 'JIRA_TO_FRESH'), fresh: mappingSignatures(rule, 'FRESH_TO_JIRA') });
+    const stored = signatures(integration);
+    if (next && isDeepStrictEqual(signatures(next), stored)) return;
+    // In pages for the memory only: the caller stores the new rule next, so nothing may come in between.
+    for (const links of this.db.syncLinkPages(integrationId, { strict: true })) for (const link of links) {
       const metadata = link.metadata ?? {};
       const jiraMappingSignatures = metadata.jiraMappingSignatures ?? stored.jira;
       const freshMappingSignatures = metadata.freshMappingSignatures ?? stored.fresh;
@@ -399,24 +404,31 @@ export class SyncEngine {
 
   /**
    * Queue an explicit resync: one background-priority RESYNC_LINK job per linked record, processed by the QueueWorker
-   * with its retry, backoff and rate-limit pause. Returns immediately; links with a missing-remote flag are included.
+   * with its retry, backoff and rate-limit pause. Resolves when all are queued; links with a missing-remote flag are included.
    */
-  public enqueueResync(integrationId: string): { total: number; queued: number; alreadyQueued: number } {
+  public async enqueueResync(integrationId: string): Promise<{ total: number; queued: number; alreadyQueued: number }> {
     const integration = this.db.getIntegration(integrationId);
     if (!integration) throw new Error(`Integration ${integrationId} not found`);
     if (!this.getClients(integrationId)) throw new Error('Jira and Freshworks connections are required for resync');
 
-    const links = this.db.getSyncLinksByIntegration(integrationId);
-    const { queued, alreadyQueued } = this.db.enqueueResyncLinks(integrationId, links);
+    const result = { total: 0, queued: 0, alreadyQueued: 0 };
+    for (const links of this.db.syncLinkPages(integrationId)) {
+      // A page is read and queued in one step, so a pair unlinked or a rule deleted meanwhile gets no job.
+      const { queued, alreadyQueued } = this.db.enqueueResyncLinks(integrationId, links);
+      result.total += links.length;
+      result.queued += queued;
+      result.alreadyQueued += alreadyQueued;
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
     this.db.addLog({
       id: crypto.randomUUID(),
       integrationId: integration.id,
       triggerSource: 'RESYNC_CHECKS',
       action: 'RECONCILE',
       status: 'SUCCESS',
-      message: `Resync queued for ${queued} linked records (${alreadyQueued} already queued)`
+      message: `Resync queued for ${result.queued} linked records (${result.alreadyQueued} already queued)`
     });
-    return { total: links.length, queued, alreadyQueued };
+    return result;
   }
 
   /** Applies the rule's `onRemoteDelete` to a pair marked as missing a record (a REMOTE_DELETION job). */

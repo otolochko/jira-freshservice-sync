@@ -1076,7 +1076,7 @@ export async function apiRoutes(
     const refusal = ruleSaveRefusal(rule, existing);
     if (refusal) return { ok: false, ...refusal };
     // Legacy links get the signatures of the rule as stored now, so the change is replayed on them (never the new rule's).
-    if (existing) syncEngine.initializeMappingSignatures?.(existing.id);
+    if (existing) syncEngine.initializeMappingSignatures?.(existing.id, rule);
     try {
       const recorded = db.saveIntegration(rule, revision);
       return { ok: true, rule, version: recorded?.version ?? db.currentRuleVersion(rule.id), recorded };
@@ -1321,7 +1321,7 @@ export async function apiRoutes(
 
   fastify.post('/integrations/:id/resync', async (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     try {
-      const result = syncEngine.enqueueResync(req.params.id);
+      const result = await syncEngine.enqueueResync(req.params.id);
       return reply.code(202).send({ success: true, ...result, ...waitsFor(req.params.id) });
     } catch (err: any) {
       return reply.code(400).send({ error: err.message });

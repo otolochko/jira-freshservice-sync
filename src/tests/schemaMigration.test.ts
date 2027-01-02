@@ -6,7 +6,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { AppDatabase } from '../db/database.js';
 
-const LIST_INDEXES = ['idx_sync_links_recent', 'idx_sync_links_integration_recent', 'idx_sync_links_flagged', 'idx_queue_status_type'];
+const LIST_INDEXES = ['idx_sync_links_recent', 'idx_sync_links_integration_recent', 'idx_sync_links_flagged', 'idx_sync_links_pending', 'idx_queue_status_type'];
 const NEW_INDEXES = ['idx_sync_links_integration', 'idx_synced_tasks_link', 'idx_comments_link', 'idx_attachments_link_hash', 'idx_logs_status_created', ...LIST_INDEXES];
 const DROPPED_INDEXES = ['idx_sync_links_jira_key', 'idx_sync_links_fresh_id', 'idx_queue_claim'];
 
@@ -79,6 +79,7 @@ test('an older database gets the indexes of the health report and the lists, fil
       assert.ok(!indexNames(h).includes('idx_queue_claim'));
       assert.equal(h.pragma('user_version', { simple: true }), 3);
       assert.deepEqual(upgraded.listFlaggedSyncLinks().map(link => link.id), ['review']);
+      assert.equal(upgraded.listSyncLinks({ limit: 50, offset: 0, attention: () => true }).total, 1);
       assert.equal(upgraded.listSyncLinks({ limit: 50, offset: 0 }).links.length, 2);
     } finally { upgraded.close(); }
   });

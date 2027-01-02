@@ -453,44 +453,50 @@ export class PollingService {
                   }
                 }
               }
-              if (dropped || !this.isActive(rule, direction, connectionId)) {
-                // Abandoned without completing (paused, rule disabled, its direction or this side's connection changed): a
-                // request this cycle took is put back, so it runs after the resume; the next scan drops it if the rule no
+              /** Ends the cycle without completing it: sync was paused, or the rule, its direction or this side's connection changed. */
+              const abandon = () => {
+                // A request this cycle took is put back, so it runs after the resume; the next scan drops it if the rule no
                 // longer polls this direction.
                 if (taken && !this.stopping) this.requested.add(streakKey);
                 if (trace) {
                   trace.info('Cycle abandoned: sync was paused or is stopping, or the rule, its direction or this side\'s connection changed; the checkpoint stays');
                   trace.end('ABANDONED', CYCLE_ABANDONED);
                 }
-                return;
-              }
+              };
+              if (dropped || !this.isActive(rule, direction, connectionId)) return abandon();
+              // A partial cursor is safe to commit whatever the time: every page up to it is queued. The budget is for the
+              // provider: a sweep that fails the cycle by its own length would be repeated by every cycle.
+              if (!partialCursor) checkBudget();
               if ((sweepActive || sweepClosed) && !partialCursor) {
-                const pendingEffects = this.db.getLinkIdsWithSideEffectIntents(rule.id);
-                const allLinks = this.db.getSyncLinksByIntegration(rule.id);
-                // A pair whose remote record was not found is left to discovery and manual sync.
-                const links = allLinks.filter(link => !link.metadata?.missingRemote &&
-                  (isClosedLink(link, pendingEffects.has(link.id), rule.freshClosedStatuses) ? sweepClosed : sweepActive));
-                // Only its deletion policy is: one that did not finish (the rule was off, the job failed), and one that found both
-                // records, since no other job of the sweep would notice a later deletion.
-                if (hasDeletionPolicy(rule)) {
-                  for (const link of allLinks) if (['PENDING', 'FOUND'].includes(link.metadata?.missingRemote?.policy ?? '')) this.db.enqueueRemoteDeletion(link, now);
+                const swept = { inserted: 0, coalesced: 0, raised: 0, sample: [] as Array<string | number> };
+                let active = true;
+                for (const links of this.db.syncLinkPages(rule.id)) {
+                  const pendingEffects = this.db.getLinkIdsWithSideEffectIntents(rule.id);
+                  // A pair whose remote record was not found is left to discovery and manual sync.
+                  const due = links.filter(link => !link.metadata?.missingRemote &&
+                    (isClosedLink(link, pendingEffects.has(link.id), rule.freshClosedStatuses) ? sweepClosed : sweepActive))
+                    .map(link => direction === 'JIRA_TO_FRESH' ? link.jiraIssueKey : link.freshTicketId);
+                  // Only its deletion policy is: one that did not finish (the rule was off, the job failed), and one that found both
+                  // records, since no other job of the sweep would notice a later deletion.
+                  if (hasDeletionPolicy(rule)) {
+                    for (const link of links) if (['PENDING', 'FOUND'].includes(link.metadata?.missingRemote?.policy ?? '')) this.db.enqueueRemoteDeletion(link, now);
+                  }
+                  const queued = this.db.enqueuePollingEntities(rule.id, direction, due, { priority: QUEUE_PRIORITY.SWEEP });
+                  if (trace) {
+                    for (const result of queued) swept[result.action]++;
+                    swept.sample.push(...due.slice(0, 20 - swept.sample.length));
+                  }
+                  // A page is read, decided and queued in one step, so a pair unlinked meanwhile gets no job. Then the rest of
+                  // the server has its turn, and the cycle goes on only if it may still queue and complete.
+                  await new Promise<void>(resolve => setImmediate(resolve));
+                  active = this.isActive(rule, direction, connectionId);
+                  if (!active) break;
                 }
-                const swept = { inserted: 0, coalesced: 0, raised: 0 };
-                for (let offset = 0; offset < links.length; offset += 250) {
-                  const queued = this.db.enqueuePollingEntities(rule.id, direction, links.slice(offset, offset + 250)
-                    .map(link => direction === 'JIRA_TO_FRESH' ? link.jiraIssueKey : link.freshTicketId), { priority: QUEUE_PRIORITY.SWEEP });
-                  if (trace) for (const result of queued) swept[result.action]++;
-                }
-                if (trace) {
-                  trace.info(`Linked sweep (${[sweepActive ? 'active' : '', sweepClosed ? 'closed' : ''].filter(Boolean).join(' and ')} pairs): ${links.length} records queued at SWEEP tier`, {
-                    ...swept, sample: links.slice(0, 20).map(link => direction === 'JIRA_TO_FRESH' ? link.jiraIssueKey : link.freshTicketId)
-                  });
-                }
+                trace?.info(`Linked sweep (${[sweepActive ? 'active' : '', sweepClosed ? 'closed' : ''].filter(Boolean).join(' and ')} pairs): ${swept.inserted + swept.coalesced + swept.raised} records queued at SWEEP tier`, swept);
+                if (!active) return abandon();
               } else if ((sweepActive || sweepClosed) && trace) {
                 trace.info('Linked sweep due but deferred: it runs once the partial scan has caught up');
               }
-              // A partial cursor is safe to commit whatever the time: every page up to it is queued.
-              if (!partialCursor) checkBudget();
               const completedAt = new Date().toISOString();
               // A partial scan goes on from its cursor at once, or when the rate limit that stopped it ends, and leaves the
               // sweep for when it has caught up.
