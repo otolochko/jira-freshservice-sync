@@ -5440,6 +5440,12 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
   statistics SQLite prefers an index with a range on its second column to the index of the key. Raising a waiting job by its
   `dedup_key` walked the whole backlog that way: a discovery page of 100 waiting records took 2.6 s with 200,000 waiting jobs.
   A `+` before the column of the range (`+priority > ?`) leaves only the key, and the page takes 0.7 ms.
+- **Rule:** a number that no index can answer and that every dashboard asks for on a timer is counted once for all of them
+  and reused for a multiple of the time its count took, for a minute at most (`src/routes/api/dailyStatsCache.ts`,
+  JFSHD-226). A slow count then runs rarely, and a fast one still gives current numbers; a fixed lifetime would make a small
+  installation look stale for no gain. An answer that ends with today is not reused on the next UTC day, and no answer while
+  the clock shows a time before its count: after the clock was set back it would stay until that time has come again. Two
+  views of one number (here the chart periods) use the same count, or they contradict each other on the screen.
 - **Rule:** a schema step belongs in `initSchema`, which keeps SQLite's temporary data in memory (`temp_store`). Elsewhere a
   step over a large table needs a temporary file, and the server does not start where it cannot write one
   (`schemaMigration.test.ts`).
@@ -5454,7 +5460,8 @@ docs/database.md (the trace file); behaviour: docs/sync-engine.md (Debug traces)
 - **Check:** `npm run bench -- --links 100000 --only '<case name or regex>'` before and after the change; a new query that
   can grow with the links, jobs or log entries gets a case in `scripts/bench-cases.mjs`. `scripts/bench.test.mjs` runs
   every case in CI but checks no timing. `src/tests/queryPlans.test.ts` checks the query plans of the health report, the lists
-  and the claim; it takes the statements from the calls themselves.
+  and the claim; it takes the statements from the calls themselves. `src/tests/dailyStats.test.ts` checks how long a count is
+  reused, the periods, midnight UTC, a clock that was set back and the purge.
 
 ## 59. A request body is checked only when its route is in the schema table
 

@@ -2,7 +2,8 @@
 
 How Sync Hub behaves with 10,000, 100,000 and 1,000,000 linked pairs, how that was measured, and what it means for the
 choice of a storage backend. The numbers are from one run on 2027-01-01 (application 3.0.0, commit `d9d41b7` with the indexes of
-JFSHD-225). [§8](#8-what-the-indexes-changed) compares them with a run before the indexes.
+JFSHD-225). [§8](#8-what-the-indexes-changed) compares them with a run before the indexes. The daily statistics and the Overview were
+measured again on 2027-01-02, with one count for all dashboards (JFSHD-226).
 
 - [1. Summary](#1-summary)
 - [2. Running the benchmark](#2-running-the-benchmark)
@@ -24,7 +25,7 @@ wait until it returns. So the question for each operation is how long it blocks 
 | ---: | --- |
 | 10,000 | Works well. The longest regular block is 0.5 s (the daily sweep of a rule with 5,000 pairs). |
 | 100,000 | Works, with pauses. A rule with 50,000 pairs blocks the server for 1.7 s per direction every 15 minutes and for 5.0 s once a day. |
-| 1,000,000 | Not usable with the present code. One open Overview page asks for 14 s of work every 16 seconds, and the sweep of a rule with 500,000 pairs ends the server process: it runs out of memory. |
+| 1,000,000 | Not usable with the present code. The sweep of a rule with 500,000 pairs ends the server process: it runs out of memory. While an Overview page is open, counting the daily statistics blocks the server for 3.3 s about once a minute, or for 7.1 s when the charts show 90 days. |
 
 - **The sync path does not depend on the size.** Claiming and completing a job takes 0.73 ms, finding a pair 0.06 ms,
   saving one 0.17 ms and queueing 100 changed records 1.6 ms, with 10,000 links as with 1,000,000, also with two million
@@ -86,8 +87,9 @@ samples of a sweep took almost six times the median. Claiming a job with 1,000,0
 were created and 0.73 to 0.74 ms in two repeats with `--reuse`; the tables have the first repeat. Repeat a number that looks wrong
 before you look for a reason.
 
-*Queue a discovery page of 100 waiting records* was added and measured later the same day, with the change that the end of
-[§8](#8-what-the-indexes-changed) describes.
+*Queue a discovery page of 100 waiting records* was added and measured later the same day, and the cases of the daily statistics and
+the Overview on 2027-01-02, each with its change that the end of [§8](#8-what-the-indexes-changed) describes. In the Overview case
+the clock of the API moves 4 seconds with each refresh, so the daily statistics are counted as often as for a real page.
 
 ## 4. Data set
 
@@ -160,17 +162,21 @@ The samples above 10 ms while queueing are checkpoints of the write-ahead log: w
 | `GET /api/stats` (backlog) | 1.5 (1.8) | 18 (19) | 178 (184) |
 | `GET /api/integrations` | 1.0 (1.4) | 4.2 (4.8) | 39 (41) |
 | `GET /api/integrations` (backlog) | 2.6 (3.1) | 20 (21) | 211 (215) |
-| `GET /api/stats/daily?days=14` | 21 (21) | 264 (268) | 3,338 (3,363) |
+| count the daily statistics, 14 days | 18 (19) | 255 (259) | 3,254 (3,345) |
+| `GET /api/stats/daily?days=14` | 0.20 (0.36) | 0.21 (0.37) | 0.21 (0.34) |
 | `GET /api/stats/queue-hourly` | 104 (114) | 165 (179) | 165 (172) |
 | `GET /api/logs/runs?limit=5` | 2.4 (3.2) | 2.3 (3.2) | 2.3 (3.1) |
 | log search, text without a match | 7.5 (9.4) | 26 (28) | 27 (46) |
 | `GET /api/metrics` | 14 (15) | 30 (31) | 134 (143) |
-| Overview open for 16 s | 112 (115) | 1,176 (1,180) | 14,096 (14,149) |
+| Overview open for 16 s | 108 (109) | 351 (357) | 626 (3,875) |
 
 `Overview open for 16 s` is what one open Overview page requests in that time: four times the statistics, the daily
 statistics and the recent activity, once the health report and the rules. Its share of the event loop is 1% with 10,000
-links, 7% with 100,000 and 88% with 1,000,000, most of it for the daily statistics. On every other page a visible dashboard
-still requests the statistics every 4 seconds and the health report every 16.
+links, 2% with 100,000 and 9% with 1,000,000. The daily statistics are counted once for all open pages and then reused
+([§8](#8-what-the-indexes-changed)), and the row of `GET /api/stats/daily` shows an answer from the reused count. With 1,000,000
+links only one of four such windows has a count: the median shows a window without one, the 95th percentile the one with it, and
+the share covers all four. On every other page a visible dashboard still requests the statistics every 4 seconds and the health
+report every 16.
 
 ### 6.3 Links
 
@@ -227,7 +233,7 @@ for the process and its file cache, on an NVMe disk:
 | claim and complete one job | 0.73 | 0.71 |
 | `GET /api/health/details` | 77 | 85 |
 | `GET /api/stats` | 115 | 121 |
-| `GET /api/stats/daily?days=14` | 3,338 | 3,536 |
+| count the daily statistics, 14 days | 3,254 | 3,164 |
 | `GET /api/links` first page | 7.8 | 7.9 |
 | link search, no match | 628 | 23,055 |
 
@@ -264,7 +270,7 @@ empties, and changes that only a sweep finds arrive later than the interval says
 | *Needs attention* filter | Reads and parses every link before it takes one page | `listSyncLinks` with `filter` |
 | Sweep, resync, saving a rule | Read and parse every link of the rule at once, the sweep of the open pairs too. A sweep that ends the process is still due after the restart | `getSyncLinksByIntegration` |
 | HTTP 429 with a large backlog | One statement moves every waiting job of the site; each new 429 moves them again | `parkQueueJobsForConnections` |
-| Daily statistics (Overview, every 4 seconds) | Count 14 days of log entries again each time | `getDailyStats` |
+| Daily statistics (Overview) | One count reads all log entries of its period. All dashboards share it, but it runs again about once a minute | `getDailyStats` |
 
 Saving a rule was not measured; it reads the links like the resync does (`SyncEngine.initializeMappingSignatures`).
 
@@ -273,7 +279,7 @@ Saving a rule was not measured; it reads the links like the resync does (`SyncEn
 JFSHD-225 added four [indexes](database.md#4-indexes): two in the order of the links list, for all rules and for one, one with the
 few links that have a flag the health report looks for, and one on the status and type of the queue jobs. The waiting and failed
 jobs of a rule are counted and deleted by their `integration_id` column instead of their JSON payload. Milliseconds, the run of
-2026-12-31 against the run above:
+2026-12-31 against the run of 2027-01-01:
 
 | Case | 100,000 before | after | 1,000,000 before | after |
 | --- | ---: | ---: | ---: | ---: |
@@ -322,6 +328,22 @@ waiting job. SQLite looked for that job by its status and priority instead of it
 record: a page of 100 such records took 0.14 s with 20,000 jobs waiting, 2.6 s with 200,000 and 27 s with
 2,000,000. By the key it takes 0.7 ms at every size.
 
+The daily statistics were counted again every 4 seconds for each open Overview. Now all dashboards share one count, which the
+server keeps for 50 times the time it took, for a minute at most and never past midnight UTC (JFSHD-226). A shorter chart period gets
+the last days of a longer count. A count of 18 ms with 10,000 links still runs at each refresh, one of 255 ms with 100,000
+about every 15 seconds, and one of 3.3 s with 1,000,000 about once a minute, however many dashboards are open. Milliseconds, both versions
+on the same databases:
+
+| Case | 100,000 before | after | 1,000,000 before | after |
+| --- | ---: | ---: | ---: | ---: |
+| `GET /api/stats/daily?days=14` | 264 | 0.21 | 3,279 | 0.21 |
+| Overview open for 16 s | 1,174 | 351 | 13,446 | 626, with a count 3,875 |
+
+The count itself did not become faster. Grouping the entries by run first, instead of counting distinct runs, took about 0.3 s
+longer with 1,000,000 links. Counting only today takes 0.2 s just after midnight UTC and about twice as long at the end of the day, so
+keeping the finished days is the next step if that pause matters. Two things change a finished day: the retention purge, and a later
+entry of a run that failed on it, mostly from a retry.
+
 ## 9. What this means for the storage backend
 
 Input for the decision on a PostgreSQL backend (JFSHD-131):
@@ -336,9 +358,9 @@ Input for the decision on a PostgreSQL backend (JFSHD-131):
   about them, and the database is only half of that work: Sync Hub allows one server process per database because the pair locks,
   the rate-limit pauses, the polling scheduler and the startup recovery live in the process. They would have to move out as well.
 
-The order suggested by the numbers: cached daily statistics (JFSHD-226), then the reads of whole
-rules and the *Needs attention* filter in pages with only the columns they need (JFSHD-227), and parking without moving every job
-(JFSHD-228). The indexes came first (JFSHD-225). Measure again after each.
+The order suggested by the numbers: the reads of whole rules and the *Needs attention* filter in pages with only the columns they
+need (JFSHD-227), then parking without moving every job (JFSHD-228). The indexes (JFSHD-225) and one count of the daily statistics
+for all dashboards (JFSHD-226) came first. Measure again after each.
 
 ## 10. Limits of these numbers
 

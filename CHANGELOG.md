@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- **Overview with many synced pairs** (JFSHD-226): all open dashboards share one count of the numbers behind the Activity charts and **Run success**. Before, the server counted them again every 4 seconds for each open Overview and did nothing else meanwhile. A small installation still shows new runs within seconds. With hundreds of thousands of pairs the numbers can be up to a minute behind, also after **Refresh**, and the page says so. One open Overview takes 2% of the server's time instead of 7% with 100,000 pairs, and 9% instead of 84% with 1,000,000 ([Performance](docs/performance.md)). For API clients: `GET /api/stats/daily` answers from this count, with the same fields.
+
 ## [3.1.0] - 2027-01-02
 
 ### Highlights

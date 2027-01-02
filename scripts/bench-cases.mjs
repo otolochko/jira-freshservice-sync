@@ -46,7 +46,8 @@ async function buildApp(ctx) {
   // Never started: the Queue page and the metrics only read it.
   const queueWorker = new QueueWorker(db, syncEngine, alertService, 2000, {}, rateLimitPause);
   ctx.app = Fastify();
-  await ctx.app.register(apiRoutes, { prefix: '/api', db, migrationEngine: {}, alertService, syncEngine, rateLimitPause, queueWorker });
+  ctx.aheadMs = 0;
+  await ctx.app.register(apiRoutes, { prefix: '/api', db, migrationEngine: {}, alertService, syncEngine, rateLimitPause, queueWorker, now: () => Date.now() + ctx.aheadMs });
   await ctx.app.ready();
 }
 
@@ -237,15 +238,29 @@ export const CASES = [
   requests('GET /api/stats (backlog)', 'Dashboard', '/api/stats', 'backlog'),
   requests('GET /api/integrations', 'Dashboard', '/api/integrations'),
   requests('GET /api/integrations (backlog)', 'Dashboard', '/api/integrations', 'backlog'),
+  {
+    name: 'count the daily statistics, 14 days', group: 'Dashboard', state: 'steady',
+    run(ctx) {
+      assert.equal(ctx.db.getDailyStats(14).length, 14);
+    },
+  },
+  // Answered from the last count while that is reused (src/routes/api/dailyStatsCache.ts).
   requests('GET /api/stats/daily?days=14', 'Dashboard', '/api/stats/daily?days=14'),
   requests('GET /api/stats/queue-hourly', 'Dashboard', '/api/stats/queue-hourly'),
   requests('GET /api/logs/runs?limit=5', 'Dashboard', '/api/logs/runs?limit=5'),
   requests('log search, text without a match', 'Dashboard', '/api/logs/runs?limit=50&q=no-such-text-anywhere'),
   requests('GET /api/metrics', 'Dashboard', '/api/metrics'),
-  // Four 4-second ticks of an open Overview page (src/web/parts/shell.ts pollTick and refreshPage).
-  requests('Overview open for 16 s', 'Dashboard', [1, 2, 3, 4].flatMap(tick => [
-    '/api/stats', ...(tick === 4 ? ['/api/health/details', '/api/integrations'] : []), '/api/stats/daily?days=14', '/api/logs/runs?limit=5',
-  ])),
+  // Four 4-second ticks of an open Overview page (src/web/parts/shell.ts pollTick and refreshPage). The clock of the API
+  // moves with them, so the daily statistics are counted as often as for a real page.
+  {
+    name: 'Overview open for 16 s', group: 'Dashboard', state: 'steady', setup: buildApp,
+    async run(ctx) {
+      for (const tick of [1, 2, 3, 4]) {
+        ctx.aheadMs += 4000;
+        for (const url of ['/api/stats', ...(tick === 4 ? ['/api/health/details', '/api/integrations'] : []), '/api/stats/daily?days=14', '/api/logs/runs?limit=5']) await ctx.get(url);
+      }
+    },
+  },
 
   requests('GET /api/links first page', 'Links', '/api/links?limit=50&offset=0'),
   requests('GET /api/links deep page', 'Links', links => `/api/links?limit=50&offset=${Math.floor(links / 2)}`),

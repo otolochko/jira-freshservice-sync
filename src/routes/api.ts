@@ -67,6 +67,7 @@ import { IntegrationRule, Connection, FreshConfig, NotificationConfig, AlertNoti
 import type { ApiContext } from './api/apiContext.js';
 import { applyItemSchema, bodySchemas, importItemSchema, integrationSchema, optionalId, text, validationDetails } from './api/bodySchemas.js';
 import { registerConnectionRoutes } from './api/connectionRoutes.js';
+import { dailyStatsCache } from './api/dailyStatsCache.js';
 import { registerLinkRoutes } from './api/linkRoutes.js';
 import { blankAsAbsent, logFilterShape, parseLogBound, toLogFilters, toTraceFilters, traceFilterShape } from './api/queryFilters.js';
 import { registerQueueRoutes } from './api/queueRoutes.js';
@@ -407,11 +408,12 @@ export async function apiRoutes(
     return db.getStats();
   });
 
-  // Per-day sync_logs aggregates (UTC), zero-filled, oldest first.
+  // Per-day sync_logs aggregates (UTC), zero-filled, oldest first. All dashboards share one count.
+  const dailyStats = dailyStatsCache(days => db.getDailyStats(days), now);
   fastify.get('/stats/daily', async (req: FastifyRequest<{ Querystring: { days?: string } }>, reply: FastifyReply) => {
     const query = z.object({ days: z.coerce.number().int().min(1).max(90).default(14) }).safeParse(req.query);
     if (!query.success) return reply.code(400).send({ error: 'Invalid stats query' });
-    return { days: db.getDailyStats(query.data.days) };
+    return { days: dailyStats(query.data.days) };
   });
 
   // Queue jobs finished per UTC hour over the last 24 hours (COMPLETED and FAILED), zero-filled, oldest first.
