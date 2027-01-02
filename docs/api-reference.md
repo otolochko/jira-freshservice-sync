@@ -602,6 +602,8 @@ curl -H "Authorization: Bearer $MANAGEMENT_API_TOKEN" -X GET http://localhost:30
 
 Returns per-day aggregates of the sync log for the last `days` UTC calendar days, for the dashboard charts. Days without log entries are zero-filled.
 
+All callers share one count, and a shorter period gets the last days of a longer one. The count is kept for 50 times the time it took, for a minute at most and never past midnight UTC. It reads every log entry of its days: in the [benchmark](performance.md) a count of 14 days is kept for about a second with 10,000 pairs and for 13 seconds with 100,000, one of 30 or 90 days for more than twice as long. So on a large installation today's numbers can be up to a minute behind Activity logs. No parameter forces a new count, except `days` when it asks for more days than the kept count has.
+
 - **Method**: `GET`
 - **Path**: `/api/stats/daily`
 - **Query Parameters**: `days` (integer 1-90, default 14)
