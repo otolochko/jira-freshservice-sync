@@ -76,7 +76,7 @@ export function renderMarkdown({ startedAt, environment, sizes, results }) {
 
 /**
  * Waits until a copy is on the disk, and puts it into the file cache in the place of its source. Without that a case also
- * measures the writing of its own copy (a sweep of 50,000 links took 20 s instead of 8 s), or reads a large copy from the disk.
+ * measures the writing of its own copy, or reads a large copy from the disk.
  */
 function settle(source, copy) {
   const fd = fs.openSync(copy, 'r+');
@@ -160,7 +160,9 @@ async function measure(testCase, file, links, tooSlowMs) {
   while (testCase.once && outcomes.length < 3 && outcomes.at(-1).medianMs < tooSlowMs);
   if (outcomes.length === 1 || outcomes.at(-1).status !== 'ok') return outcomes.at(-1);
   outcomes.sort((a, b) => a.medianMs - b.medianMs);
-  return { ...outcomes[1], samples: outcomes.length, p95Ms: outcomes.at(-1).medianMs, maxMs: outcomes.at(-1).medianMs };
+  const slowest = outcomes.at(-1).medianMs;
+  return { ...outcomes[1], samples: outcomes.length, p95Ms: slowest, maxMs: slowest,
+    ...(outcomes[1].stallMs !== undefined && { stallMs: Math.max(...outcomes.map(outcome => outcome.stallMs)) }) };
 }
 
 async function describeEnvironment(dir) {

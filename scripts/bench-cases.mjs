@@ -207,7 +207,7 @@ export const CASES = [
     },
   },
   {
-    name: 'queue a sweep page of 250 waiting records', group: 'Queue', state: 'backlog', writes: true,
+    name: 'queue 250 waiting sweep records', group: 'Queue', state: 'backlog', writes: true,
     run(ctx) {
       const keys = takeBigRuleLinks(ctx, 250).map(link => link.jiraKey);
       const { ms, result } = timed(() => ctx.db.enqueuePollingEntities(BIG_RULE, 'JIRA_TO_FRESH', keys, { priority: QUEUE_PRIORITY.SWEEP }));

@@ -35,6 +35,7 @@ function fixture(t: TestContext, count: number) {
   const pages = db.syncLinkPages.bind(db);
   db.syncLinkPages = function* (id, options) {
     let page = 0;
+    assert.equal(options?.size, undefined, 'the server reads pages of the default size');
     for (const links of pages(id, { ...options, size: 2 })) {
       setImmediate(() => between(++page)); // Queued before the turn the reader of this page asks for.
       yield links;
@@ -66,6 +67,9 @@ test('the links of a rule come in pages, once and in the order they were linked,
     if (links.some(link => link.jiraIssueKey === 'P-1')) { f.unlink(4); f.save(6); }
   }
   assert.deepEqual(seen, ['P-1', 'P-2', 'P-3', 'P-5'], 'not the pair linked meanwhile');
+
+  for (let n = 7; n <= 502; n++) f.save(n);
+  assert.deepEqual(keys().map(page => page.length), [500, 1]);
 });
 
 test('a sweep gives the server a turn after each page and completes after the last', async t => {
@@ -97,10 +101,11 @@ test('a page is decided by what is stored at its turn: a delivery reserved meanw
   assert.deepEqual(f.queued(), ['P-3']);
 });
 
-for (const [what, change] of Object.entries<(f: ReturnType<typeof fixture>) => void>({
+for (const [what, change] of Object.entries<(f: ReturnType<typeof fixture>, polling: PollingService) => void>({
   'the rule is disabled': f => { f.db.saveIntegration({ ...f.rule, enabled: false }); },
   'the rule turns to the other direction': f => { f.db.saveIntegration({ ...f.rule, direction: 'FRESH_TO_JIRA' }); },
   'the rule is deleted': f => { f.db.deleteIntegration('rule'); },
+  'the server stops': (_f, polling) => { void polling.stop(); },
   'maintenance starts': () => {}
 })) {
   test(`${what} between two pages of a sweep: the cycle ends there without a checkpoint or a sweep time`, async t => {
@@ -109,7 +114,7 @@ for (const [what, change] of Object.entries<(f: ReturnType<typeof fixture>) => v
     const lines: string[] = [];
     const polling = new PollingService(f.db, f.engine, { isPaused: () => paused,
       traceSink: { write: trace => { lines.push(...JSON.parse(trace.body).map((line: { msg: string }) => line.msg)); } } });
-    f.betweenPages(page => { if (page === 1) { change(f); paused = what === 'maintenance starts'; } });
+    f.betweenPages(page => { if (page === 1) { change(f, polling); paused = what === 'maintenance starts'; } });
     polling.requestPoll('rule', ['JIRA_TO_FRESH']);
     await polling.runOnce();
     assert.deepEqual(f.queued(), what === 'the rule is deleted' ? [] : ['P-1', 'P-2']);
@@ -204,10 +209,12 @@ test('a save that keeps every mapping reads no link of the rule; one that change
     assert.deepEqual([jiraMappingSignatures, freshMappingSignatures], [mappingSignatures(before, 'JIRA_TO_FRESH'), mappingSignatures(before, 'FRESH_TO_JIRA')]);
     assert.deepEqual(jiraSnapshot?.statusMapping, { of: 'Open', to: 2 }, 'so the next run of the pair sends the new status');
   }
-  // A mapping of one direction is enough.
+  // A mapping of one direction is enough. The links have their signatures now, so the save writes none of them.
+  f.raw.prepare("UPDATE sync_links SET last_synced_at = '2026-01-01 00:00:00'").run();
   const row = (n: number, direction: string) => ({ jiraField: `customfield_${n}`, freshField: `cf_${n}`, direction });
   assert.equal(await save({ fieldMappings: [row(1, 'JIRA_TO_FRESH')] as any }), 2);
   assert.equal(await save({ fieldMappings: [row(1, 'JIRA_TO_FRESH'), row(2, 'FRESH_TO_JIRA')] as any }), 3);
+  assert.deepEqual(f.raw.prepare('SELECT DISTINCT last_synced_at FROM sync_links').pluck().all(), ['2026-01-01 00:00:00']);
 });
 
 test('a link whose metadata cannot be parsed is swept and resynced like an active one, and a rule save leaves it as it is', async t => {
@@ -235,7 +242,7 @@ test('the attention list asks only about links with a reason in their metadata o
   };
   Object.entries(unfinished).forEach(([kind, metadata], i) => {
     assert.deepEqual(pendingWork(metadata).map(work => work.kind), [kind]);
-    f.save(i + 1, { ...closed, ...metadata });
+    f.save(i + 1, { ...closed, pendingJiraFields: [], ...metadata }); // Most pairs keep an empty retry list beside the rest.
   });
   f.save(8, { ...closed, missingRemote: { since: 's', error: 'e' } });
   f.save(20, closed);
