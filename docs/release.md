@@ -14,7 +14,7 @@ Mid-week, avoiding Fridays when possible.
 
 1. Confirm the working tree is clean on up-to-date `main` and CI is green on `origin/main`.
 2. Review all commits/PRs since the previous `v*` tag (`git log <last-tag>..HEAD --oneline`) and decide the next SemVer version (`patch` for fixes/maintenance, `minor` for backwards-compatible features, `major` for breaking changes).
-3. Bump `package.json` and `package-lock.json` without creating a tag yet: `npm version --no-git-tag-version <X.Y.Z>`.
+3. Bump `package.json` and `package-lock.json` without creating a tag yet: `npm version --no-git-tag-version <X.Y.Z>`. For a new major version, also change the image tag and the release tag in the examples of [`README.md`](../README.md) and [`deployment.md`](deployment.md).
 4. Update [`CHANGELOG.md`](../CHANGELOG.md) in clear, user-facing English (Keep a Changelog format: *Highlights*, *Added*, *Changed*, *Fixed*, and *Upgrade Notes* whenever schema migrations, env vars, or breaking behaviors apply), and update the comparison links at the bottom.
 5. Run `npm run lint && npm test` locally (and run `npm run test:live:sandbox` before releasing changes that touch live Jira/Freshworks sync paths when sandbox credentials are available).
 6. Commit `package.json`, `package-lock.json`, and `CHANGELOG.md` as `chore(release): vX.Y.Z` and merge/push to `main`.

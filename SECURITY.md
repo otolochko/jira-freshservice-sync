@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes go into the latest release (currently 2.x) and `main`. Older releases are not patched; upgrade instead.
+Security fixes go into the latest release and `main`. Older releases are not patched; upgrade instead.
 
 ## Reporting a vulnerability
 

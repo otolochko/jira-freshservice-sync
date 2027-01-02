@@ -323,7 +323,7 @@ Two supported deployment patterns:
 
 Stable [GitHub Releases](https://github.com/otolochko/jira-freshservice-sync/releases) publish multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/otolochko/jira-freshservice-sync` with tags `X.Y.Z`, `X.Y`, `X`, and `latest`.
 
-To run the published release image with Docker Compose instead of building locally, replace the `build:` block in `docker-compose.yml` with `image: ghcr.io/otolochko/jira-freshservice-sync:1` (or pin an exact version such as `:1.0.0`):
+To run the published release image with Docker Compose instead of building locally, replace the `build:` block in `docker-compose.yml` with `image: ghcr.io/otolochko/jira-freshservice-sync:3` (or pin an exact version such as `:3.1.0`):
 
 ```bash
 # Pull the latest matching release and recreate the container
