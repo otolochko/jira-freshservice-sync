@@ -68,9 +68,12 @@ test('the links of a rule are read in pages through its index, and storing the r
   // A rule that goes back to only marking pairs takes the waiting deletion policies back: of the marked links, not of all.
   // And every save stamps the links without a connection, of which there are none since connections exist.
   db.saveIntegration({ ...db.getIntegration('r')!, onRemoteDelete: 'ADD_INTERNAL_NOTE' });
-  const plans = plansOf(db, () => db.saveIntegration({ ...db.getIntegration('r')!, onRemoteDelete: undefined }));
-  assert.deepEqual(plans.filter(plan => /^(SEARCH|SCAN) sync_links/.test(plan)), ['SEARCH sync_links USING INDEX idx_sync_links_flagged (integration_id=?)',
-    'SEARCH sync_links USING INDEX sqlite_autoindex_sync_links_2 (jira_connection_id=?)', 'SEARCH sync_links USING INDEX sqlite_autoindex_sync_links_3 (fresh_connection_id=?)']);
+  const readsOfSave = () => plansOf(db, () => db.saveIntegration({ ...db.getIntegration('r')!, onRemoteDelete: undefined })).filter(plan => /^(SEARCH|SCAN) sync_links/.test(plan));
+  const byConnection = ['SEARCH sync_links USING INDEX sqlite_autoindex_sync_links_2 (jira_connection_id=?)', 'SEARCH sync_links USING INDEX sqlite_autoindex_sync_links_3 (fresh_connection_id=?)'];
+  assert.deepEqual(readsOfSave(), ['SEARCH sync_links USING INDEX idx_sync_links_flagged (integration_id=?)', ...byConnection]);
+  // The statistics that the sqlite3 program of a distribution leaves: they say only that all links have one connection.
+  (db as any).db.exec('ANALYZE; DROP TABLE sqlite_stat4; ANALYZE sqlite_schema');
+  assert.deepEqual(readsOfSave(), byConnection);
 });
 
 test('a claim finds the tiers, the rules and the jobs with index probes only', t => {

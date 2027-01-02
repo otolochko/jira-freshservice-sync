@@ -2087,15 +2087,16 @@ export class AppDatabase {
   private backfillLegacyConnectionIds(rule: IntegrationRule): void {
     if (!rule.jiraConnectionId && !rule.freshConnectionId) return;
     try {
-      // The + leaves the indexes that start with the connection: without it every save reads all links of the rule to find none.
+      // The + and unlikely() make SQLite look for these links by their connection, also when the statistics of an ANALYZE say that
+      // every link has the same one. Otherwise each save reads all links of the rule, or of all rules, to find none.
       if (rule.jiraConnectionId) {
-        this.db.prepare("UPDATE sync_links SET jira_connection_id = ? WHERE +integration_id = ? AND jira_connection_id = ''").run(rule.jiraConnectionId, rule.id);
+        this.db.prepare("UPDATE sync_links SET jira_connection_id = ? WHERE +integration_id = ? AND unlikely(jira_connection_id = '')").run(rule.jiraConnectionId, rule.id);
         this.db.prepare(`UPDATE synced_tasks SET jira_connection_id = ? WHERE jira_connection_id = ''
           AND sync_link_id IN (SELECT id FROM sync_links WHERE integration_id = ?)`).run(rule.jiraConnectionId, rule.id);
         this.db.prepare("UPDATE creation_intents SET source_connection_id = ? WHERE integration_id = ? AND direction = 'JIRA_TO_FRESH' AND source_connection_id = ''").run(rule.jiraConnectionId, rule.id);
       }
       if (rule.freshConnectionId) {
-        this.db.prepare("UPDATE sync_links SET fresh_connection_id = ? WHERE +integration_id = ? AND fresh_connection_id = ''").run(rule.freshConnectionId, rule.id);
+        this.db.prepare("UPDATE sync_links SET fresh_connection_id = ? WHERE +integration_id = ? AND unlikely(fresh_connection_id = '')").run(rule.freshConnectionId, rule.id);
         this.db.prepare("UPDATE creation_intents SET source_connection_id = ? WHERE integration_id = ? AND direction = 'FRESH_TO_JIRA' AND source_connection_id = ''").run(rule.freshConnectionId, rule.id);
       }
     } catch (error: any) {
